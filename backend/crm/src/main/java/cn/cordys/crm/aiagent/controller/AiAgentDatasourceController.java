@@ -1,6 +1,7 @@
 package cn.cordys.crm.aiagent.controller;
 
 import cn.cordys.common.constants.PermissionConstants;
+import cn.cordys.common.exception.GenericException;
 import cn.cordys.context.OrganizationContext;
 import cn.cordys.security.SessionUtils;
 import cn.cordys.crm.aiagent.dto.datasource.AiAgentDatasource.*;
@@ -35,7 +36,12 @@ public class AiAgentDatasourceController {
     @PostMapping("/upload") @RequiresPermissions(PermissionConstants.AGENT_UPDATE)
     public View upload(@RequestParam String name, @RequestParam(defaultValue = "UTF-8") String encoding,
                        @RequestPart("file") MultipartFile file) {
-        return service.upload(name, file, encoding, OrganizationContext.getOrganizationId(), SessionUtils.getUserId());
+        try {
+            return service.upload(name, file, encoding, OrganizationContext.getOrganizationId(), SessionUtils.getUserId());
+        } catch (IllegalArgumentException e) {
+            // Expected upload errors use the application's message response instead of a stack-trace popup.
+            throw new GenericException(e.getMessage());
+        }
     }
 
     @DeleteMapping("/{id}") @RequiresPermissions(PermissionConstants.AGENT_UPDATE)

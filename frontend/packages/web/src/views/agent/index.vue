@@ -277,6 +277,7 @@
                   </n-button>
                 </div>
                 <AiAgentExecution v-if="message.role === 'assistant'" :result="message" :data-message-id="message.id" />
+                <AiAgentFeedback v-if="message.role === 'assistant'" :data-message-id="message.id" />
               </div>
             </div>
             <div v-if="loading" class="message-row message-row--assistant" role="status" aria-live="polite">
@@ -444,6 +445,7 @@
   } from '@lib/shared/api/modules/aiAgent';
   import AiAgentChart from '@lib/shared/components/ai-agent-chart.vue';
   import AiAgentExecution from '@lib/shared/components/ai-agent-execution.vue';
+  import AiAgentFeedback from '@lib/shared/components/ai-agent-feedback.vue';
   import AiAgentResult from '@lib/shared/components/ai-agent-result.vue';
   import AiAgentSqlCode from '@lib/shared/components/ai-agent-sql-code.vue';
   import AiAgentThinking from '@lib/shared/components/ai-agent-thinking.vue';

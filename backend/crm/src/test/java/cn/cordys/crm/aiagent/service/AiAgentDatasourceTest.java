@@ -272,8 +272,10 @@ class AiAgentDatasourceTest {
     }
 
     @Test void rejectsInvalidAndUnevenCsv() {
-        assertThatThrownBy(() -> imports.readCsv(new ByteArrayInputStream("a,b\n1".getBytes(StandardCharsets.UTF_8)), "UTF-8")).hasMessageContaining("不一致");
-        assertThatThrownBy(() -> imports.readCsv(new ByteArrayInputStream(new byte[0]), "UTF-8")).hasMessageContaining("表头");
+        assertThatThrownBy(() -> sources.upload("Invalid", new MockMultipartFile("file", "invalid.csv", "text/csv",
+                "a,b\n1".getBytes(StandardCharsets.UTF_8)), "UTF-8", "org", "user")).hasMessageContaining("不一致");
+        assertThatThrownBy(() -> sources.upload("Empty", new MockMultipartFile("file", "empty.csv", "text/csv",
+                "\n".getBytes(StandardCharsets.UTF_8)), "UTF-8", "org", "user")).hasMessageContaining("表头");
     }
 
     static Config database(String type) { Config c = new Config(); c.setName("DB"); c.setType(type); c.setHost("localhost"); c.setPort(3306); c.setDatabase("sales"); c.setUsername("reader"); return c; }

@@ -11,10 +11,6 @@
             <span>{{ selectedLlmProviderLabel }}</span>
             <van-icon name="arrow-down" />
           </button>
-          <button type="button" class="agent-filter-button agent-filter-button--time" @click="showTimeSheet = true">
-            <van-icon name="clock-o" />
-            <span>{{ timeRangeLabel }}</span>
-          </button>
         </div>
         <button
           type="button"
@@ -27,10 +23,24 @@
         </button>
       </header>
 
-      <label class="agent-row-limit">
-        <span>限制 1000 行数据</span>
-        <van-switch v-model="limitRows" :disabled="loading" size="20px" aria-label="限制 1000 行数据" />
-      </label>
+      <div class="agent-query-controls">
+        <button
+          type="button"
+          class="agent-filter-button agent-datasource-picker"
+          :disabled="loading"
+          :aria-label="t('agent.selectDatasource')"
+          :title="selectedDatasourceName"
+          @click="openDatasourcePicker"
+        >
+          <van-icon name="cluster-o" />
+          <span>{{ selectedDatasourceName }}</span>
+          <van-icon name="arrow-down" />
+        </button>
+        <label class="agent-row-limit">
+          <span>限制 1000 行数据</span>
+          <van-switch v-model="limitRows" :disabled="loading" size="20px" aria-label="限制 1000 行数据" />
+        </label>
+      </div>
 
       <main ref="messageScrollRef" class="agent-messages">
         <section v-if="currentSession.messages.length === 0" class="agent-welcome">
@@ -38,8 +48,8 @@
             <CrmIcon name="iconicon_bot" width="32px" height="32px" color="var(--primary-8)" />
           </div>
           <h1>{{ t('agent.welcomeTitle') }}</h1>
-          <p>{{ t('agent.welcomeSubtitle') }}</p>
-          <div class="agent-quick-prompts">
+          <p>{{ selectedDatasourceId ? selectedDatasourceName : t('agent.welcomeSubtitle') }}</p>
+          <div v-if="!selectedDatasourceId" class="agent-quick-prompts">
             <button v-for="prompt in quickPrompts" :key="prompt" type="button" @click="askQuestion(prompt)">
               {{ prompt }}
               <van-icon name="arrow" />
@@ -119,7 +129,7 @@
                       type="button"
                       class="agent-detail-table-toggle"
                       :disabled="loading"
-                      @click="askQuestion('继续查看', String(message.id))"
+                      @click="askQuestion('继续查看', String(message.id), { datasourceId: message.datasourceId })"
                     >
                       继续查看
                     </button>
@@ -141,6 +151,7 @@
                 </button>
               </div>
               <AiAgentExecution v-if="message.role === 'assistant'" :result="message" :data-message-id="message.id" />
+              <AiAgentFeedback v-if="message.role === 'assistant'" :data-message-id="message.id" />
             </div>
           </article>
 
@@ -180,8 +191,7 @@
 
       <footer class="agent-composer-shell">
         <div class="agent-context-line">
-          <span>{{ timeRangeLabel }}</span>
-          <span>{{ t('agent.dataScope') }}</span>
+          <span>{{ selectedDatasourceId ? selectedDatasourceName : t('agent.dataScope') }}</span>
         </div>
         <div class="agent-composer">
           <input
@@ -227,7 +237,7 @@
             v-else
             type="button"
             class="agent-composer__send"
-            :disabled="!questionInput.trim()"
+            :disabled="!questionInput.trim() || selectedDatasourceUnavailable"
             :aria-label="t('agent.send')"
             :title="t('agent.send')"
             @click="askQuestion(questionInput)"
@@ -303,29 +313,61 @@
       @select="selectLlmProvider"
     />
     <van-action-sheet
-      v-model:show="showTimeSheet"
-      :title="t('agent.selectTimeRange')"
-      :actions="timeRangeActions"
+      v-model:show="showDatasourceSheet"
+      :title="t('agent.selectDatasource')"
       :cancel-text="t('common.cancel')"
-      close-on-click-action
-      @select="selectTimeRange"
-    />
+    >
+      <div class="agent-datasource-sheet">
+        <div class="agent-datasource-sheet__toolbar">
+          <van-search v-model="datasourceSearchQuery" :placeholder="t('agent.searchDatasources')" shape="round" />
+          <button
+            type="button"
+            :disabled="datasourcesLoading"
+            :aria-label="t('agent.refreshDatasources')"
+            @click="loadDatasources"
+          >
+            <van-icon name="replay" />
+          </button>
+        </div>
+        <p v-if="datasourceError" class="agent-datasource-error" role="alert">{{ datasourceError }}</p>
+        <div class="agent-datasource-list" role="listbox" :aria-label="t('agent.selectDatasource')">
+          <button
+            v-for="source in datasourceActions"
+            :key="source.value"
+            type="button"
+            role="option"
+            :aria-label="source.name"
+            :aria-selected="source.value === selectedDatasourceId"
+            :disabled="source.disabled || loading"
+            @click="selectDatasource(source)"
+          >
+            <span>{{ source.name }}</span>
+            <van-icon v-if="source.value === selectedDatasourceId" name="success" aria-hidden="true" />
+          </button>
+          <van-loading v-if="datasourcesLoading" class="agent-datasource-loading" size="20px" />
+          <van-empty v-else-if="!datasourceActions.length" :description="t('agent.noDatasources')" image-size="64" />
+        </div>
+      </div>
+    </van-action-sheet>
   </CrmPageWrapper>
 </template>
 
 <script setup lang="ts">
   import { useRouter } from 'vue-router';
   import { useClipboard, useStorage } from '@vueuse/core';
+  import { showConfirmDialog, showFailToast, showSuccessToast, showToast } from 'vant';
 
   import type {
     AiAgentChatParams,
     AiAgentChatResult,
     AiAgentCitation,
+    AiAgentDatasourceItem,
     AiAgentMessageItem,
     AiAgentSessionItem,
   } from '@lib/shared/api/modules/aiAgent';
   import AiAgentChart from '@lib/shared/components/ai-agent-chart.vue';
   import AiAgentExecution from '@lib/shared/components/ai-agent-execution.vue';
+  import AiAgentFeedback from '@lib/shared/components/ai-agent-feedback.vue';
   import AiAgentResult from '@lib/shared/components/ai-agent-result.vue';
   import AiAgentSqlCode from '@lib/shared/components/ai-agent-sql-code.vue';
   import AiAgentThinking from '@lib/shared/components/ai-agent-thinking.vue';
@@ -342,14 +384,13 @@
     chatAiAgentWithAttachments,
     deleteAiAgentSession,
     exportAiAgentResult,
+    getAiAgentDatasources,
     getAiAgentMessages,
     getAiAgentSessions,
     streamAiAgent,
   } from '@/api/modules';
 
   import { AgentRouteEnum, CustomerRouteEnum, WorkbenchRouteEnum } from '@/enums/routeEnum';
-
-  import { showConfirmDialog, showFailToast, showSuccessToast, showToast } from 'vant';
 
   type MessageRole = 'assistant' | 'user';
   type AttachmentMode = 'CHAT' | 'KNOWLEDGE';
@@ -358,6 +399,7 @@
     name: string;
     value: string;
     color?: string;
+    disabled?: boolean;
   }
 
   interface EvidenceItem {
@@ -393,6 +435,7 @@
     reasoningContent?: string;
     processSteps?: AiAgentChatResult['processSteps'];
     datasourceId?: string;
+    datasourceName?: string;
     datasourceType?: string;
     evidence?: EvidenceItem[];
     llmProviderLabel?: string;
@@ -431,12 +474,17 @@
   const attachmentInputRef = ref<HTMLInputElement>();
   const showHistory = ref(false);
   const showModelSheet = ref(false);
-  const showTimeSheet = ref(false);
+  const showDatasourceSheet = ref(false);
+  const datasourceSearchQuery = ref('');
+  const datasources = ref<AiAgentDatasourceItem[]>([]);
+  const datasourcesLoading = ref(false);
+  const datasourcesLoaded = ref(false);
+  const datasourceError = ref('');
+  const selectedDatasourceId = ref('');
   const chatSearchQuery = ref('');
   const chatSearchLoading = ref(false);
   const selectedAttachmentFiles = ref<File[]>([]);
   const questionInput = ref('');
-  const timeRange = ref('30d');
   const selectedLlmProvider = ref('primary');
   const activeLlmProviderLabel = ref('');
   const loading = ref(false);
@@ -450,13 +498,6 @@
     { label: 'GPT-6.1 Sol', value: 'primary' },
     { label: 'DeepSeek-Flash', value: 'deepseek' },
   ];
-
-  const timeRangeOptions = computed(() => [
-    { label: t('agent.timeRange.7d'), value: '7d' },
-    { label: t('agent.timeRange.30d'), value: '30d' },
-    { label: t('agent.timeRange.quarter'), value: 'quarter' },
-    { label: t('agent.timeRange.year'), value: 'year' },
-  ]);
 
   const quickPrompts = computed(() => [
     t('agent.prompt.communication'),
@@ -487,21 +528,42 @@
     () =>
       llmProviderOptions.find((item) => item.value === selectedLlmProvider.value)?.label || llmProviderOptions[0].label
   );
-  const timeRangeLabel = computed(
-    () => timeRangeOptions.value.find((item) => item.value === timeRange.value)?.label || t('agent.timeRange.30d')
+  const selectedDatasourceUnavailable = computed(
+    () =>
+      !!selectedDatasourceId.value &&
+      datasourcesLoaded.value &&
+      !datasources.value.some((source) => source.id === selectedDatasourceId.value && source.selectedTables.length > 0)
   );
+  const selectedDatasourceName = computed(() => {
+    if (!selectedDatasourceId.value) return t('agent.builtinDatasource');
+    if (selectedDatasourceUnavailable.value) return t('agent.datasourceUnavailable');
+    return (
+      datasources.value.find((source) => source.id === selectedDatasourceId.value)?.name ||
+      [...currentSession.value.messages]
+        .reverse()
+        .find((message) => message.role === 'assistant' && message.datasourceId === selectedDatasourceId.value)
+        ?.datasourceName ||
+      t('agent.selectDatasource')
+    );
+  });
+  const datasourceActions = computed<SheetAction[]>(() => {
+    const actions: SheetAction[] = [
+      { name: t('agent.builtinDatasource'), value: '' },
+      ...datasources.value
+        .filter((source) => source.selectedTables.length > 0)
+        .map((source) => ({ name: source.name, value: source.id })),
+    ];
+    if (selectedDatasourceUnavailable.value) {
+      actions.push({ name: t('agent.datasourceUnavailable'), value: selectedDatasourceId.value, disabled: true });
+    }
+    const keyword = datasourceSearchQuery.value.trim().toLocaleLowerCase();
+    return keyword ? actions.filter((source) => source.name.toLocaleLowerCase().includes(keyword)) : actions;
+  });
   const llmProviderActions = computed<SheetAction[]>(() =>
     llmProviderOptions.map((item) => ({
       name: item.label,
       value: item.value,
       color: selectedLlmProvider.value === item.value ? 'var(--primary-8)' : undefined,
-    }))
-  );
-  const timeRangeActions = computed<SheetAction[]>(() =>
-    timeRangeOptions.value.map((item) => ({
-      name: item.label,
-      value: item.value,
-      color: timeRange.value === item.value ? 'var(--primary-8)' : undefined,
     }))
   );
   const filteredSessions = computed(() => {
@@ -528,8 +590,9 @@
     selectedLlmProvider.value = action.value;
   }
 
-  function selectTimeRange(action: SheetAction) {
-    timeRange.value = action.value;
+  function restoreSessionDatasource(session: ChatSession) {
+    selectedDatasourceId.value =
+      [...session.messages].reverse().find((message) => message.role === 'assistant')?.datasourceId || '';
   }
 
   function formatTime(value?: number) {
@@ -777,6 +840,7 @@
       reasoningContent: response.reasoningContent,
       processSteps: response.processSteps,
       datasourceId: response.datasourceId,
+      datasourceName: response.datasourceName,
       datasourceType: response.datasourceType,
       evidence: buildAssistantEvidence(response),
       llmProviderLabel: modelLabel(response),
@@ -867,6 +931,7 @@
       reasoningContent: storedResponse?.reasoningContent,
       processSteps: storedResponse?.processSteps,
       datasourceId: storedResponse?.datasourceId,
+      datasourceName: storedResponse?.datasourceName,
       datasourceType: storedResponse?.datasourceType,
       evidence: buildAssistantEvidence(storedResponse),
       llmProviderLabel: item.role === 'assistant' ? modelLabel(storedResponse) : undefined,
@@ -908,12 +973,15 @@
   }
 
   async function loadSessions() {
+    const initialSessionId = activeSessionId.value;
     try {
       const remoteSessions = await getAiAgentSessions();
-      if (!remoteSessions?.length) return;
+      if (!remoteSessions?.length || activeSessionId.value !== initialSessionId || loading.value) return;
       sessions.value = remoteSessions.map(toSession);
       activeSessionId.value = sessions.value[0].id;
-      await loadMessages(activeSessionId.value);
+      const session = currentSession.value;
+      await loadMessages(session.id);
+      if (activeSessionId.value === session.id) restoreSessionDatasource(session);
     } catch {
       // The local blank session remains usable if history is temporarily unavailable.
     }
@@ -925,10 +993,12 @@
   }
 
   async function selectSession(sessionId: string) {
+    if (loading.value) return;
     clearSelectedAttachments();
     activeSessionId.value = sessionId;
     showHistory.value = false;
     await loadMessages(sessionId);
+    if (activeSessionId.value === sessionId) restoreSessionDatasource(currentSession.value);
     await scrollToBottom();
   }
 
@@ -948,6 +1018,49 @@
     questionInput.value = '';
     chatSearchQuery.value = '';
     showHistory.value = false;
+  }
+
+  async function loadDatasources() {
+    if (datasourcesLoading.value) return;
+    datasourcesLoading.value = true;
+    datasourceError.value = '';
+    try {
+      const previous = datasources.value.find((source) => source.id === selectedDatasourceId.value);
+      const loaded = await getAiAgentDatasources();
+      if (!Array.isArray(loaded)) throw new Error('Invalid datasource list');
+      datasources.value = loaded;
+      datasourcesLoaded.value = true;
+      const current = loaded.find((source) => source.id === selectedDatasourceId.value);
+      if (
+        previous &&
+        current &&
+        previous.id === current.id &&
+        previous.revision !== current.revision &&
+        !loading.value
+      ) {
+        createNewChat();
+      }
+    } catch {
+      datasourceError.value = t('agent.datasourceLoadFailed');
+    } finally {
+      datasourcesLoading.value = false;
+    }
+  }
+
+  function openDatasourcePicker() {
+    if (loading.value) return;
+    datasourceSearchQuery.value = '';
+    showDatasourceSheet.value = true;
+    loadDatasources();
+  }
+
+  function selectDatasource(action: SheetAction) {
+    if (loading.value || action.disabled) return;
+    if (action.value !== selectedDatasourceId.value) {
+      selectedDatasourceId.value = action.value;
+      createNewChat();
+    }
+    showDatasourceSheet.value = false;
   }
 
   async function deleteSession(sessionId: string) {
@@ -972,6 +1085,7 @@
       const nextSession = sessions.value[Math.min(index, sessions.value.length - 1)];
       activeSessionId.value = nextSession.id;
       await loadMessages(nextSession.id);
+      if (activeSessionId.value === nextSession.id) restoreSessionDatasource(nextSession);
     }
     showSuccessToast(t('agent.deleted'));
   }
@@ -1043,6 +1157,15 @@
   ) {
     const text = question.trim();
     if (!text || loading.value) return;
+    const datasourceId = operation ? operation.datasourceId : selectedDatasourceId.value || undefined;
+    if (
+      datasourceId &&
+      datasourcesLoaded.value &&
+      !datasources.value.some((source) => source.id === datasourceId && source.selectedTables.length > 0)
+    ) {
+      showFailToast(t('agent.selectAvailableDatasource'));
+      return;
+    }
     const session = currentSession.value;
     const attachmentFiles = continueFromMessageId || operation ? [] : [...selectedAttachmentFiles.value];
     const attachmentMode = selectedAttachmentMode.value;
@@ -1081,11 +1204,10 @@
         continueFromMessageId,
         action: operation?.action,
         referenceMessageId: operation?.referenceMessageId,
-        datasourceId: operation?.datasourceId,
+        datasourceId,
         question: text,
         stream: false,
         limitRows: limitRows.value,
-        timeRange: timeRange.value,
         dataScope: 'all',
         llmProvider,
         context: { pageModule: 'agent', client: 'mobile' },
@@ -1105,6 +1227,7 @@
       session.id = response.sessionId || session.id;
       activeSessionId.value = session.id;
       session.messages.push(toAssistantMessage(response));
+      if (activeSessionId.value === session.id) restoreSessionDatasource(session);
       if (!continueFromMessageId) clearSelectedAttachments();
     } catch (error) {
       if (isCanceledRequest(error, requestController)) {
@@ -1169,6 +1292,7 @@
 
   onMounted(() => {
     loadSessions();
+    loadDatasources();
   });
 
   onBeforeUnmount(() => {
@@ -1207,13 +1331,21 @@
     gap: 8px;
     flex-shrink: 0;
   }
-  .agent-row-limit {
+  .agent-query-controls {
     display: flex;
-    justify-content: space-between;
     align-items: center;
     padding: 8px 12px;
-    font-size: 12px;
     border-bottom: 1px solid var(--text-n8);
+    background: var(--text-n10);
+    gap: 12px;
+    flex-shrink: 0;
+  }
+  .agent-row-limit {
+    display: flex;
+    align-items: center;
+    font-size: 12px;
+    white-space: nowrap;
+    gap: 8px;
     flex-shrink: 0;
   }
   .agent-toolbar__button,
@@ -1254,8 +1386,80 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .agent-filter-button--time {
-    max-width: 100px;
+  .agent-datasource-picker {
+    justify-content: flex-start;
+    max-width: none;
+    flex: 1;
+  }
+  .agent-datasource-picker > span {
+    text-align: left;
+    flex: 1;
+  }
+  .agent-datasource-picker > .van-icon {
+    flex-shrink: 0;
+  }
+  .agent-datasource-picker:disabled {
+    opacity: 0.6;
+  }
+  .agent-datasource-sheet {
+    padding: 0 12px;
+  }
+  .agent-datasource-sheet__toolbar {
+    display: flex;
+    align-items: center;
+  }
+  .agent-datasource-sheet__toolbar :deep(.van-search) {
+    min-width: 0;
+    flex: 1;
+  }
+  .agent-datasource-sheet__toolbar > button {
+    width: 44px;
+    height: 44px;
+    font-size: 18px;
+    border: 0;
+    color: var(--primary-8);
+    background: transparent;
+    flex-shrink: 0;
+  }
+  .agent-datasource-error {
+    padding: 0 12px;
+    font-size: 13px;
+    color: var(--van-danger-color);
+  }
+  .agent-datasource-list {
+    overflow-y: auto;
+    max-height: 50vh;
+  }
+  .agent-datasource-list > button {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 14px 12px;
+    width: 100%;
+    min-height: 48px;
+    font-size: 15px;
+    border: 0;
+    border-bottom: 1px solid var(--text-n8);
+    text-align: left;
+    color: var(--text-n2);
+    background: var(--text-n10);
+    gap: 12px;
+  }
+  .agent-datasource-list > button > span {
+    overflow-wrap: anywhere;
+  }
+  .agent-datasource-list > button > .van-icon {
+    flex-shrink: 0;
+  }
+  .agent-datasource-list > button[aria-selected='true'] {
+    color: var(--primary-8);
+  }
+  .agent-datasource-list > button:disabled {
+    color: var(--text-n4);
+  }
+  .agent-datasource-loading {
+    padding: 16px;
+    text-align: center;
   }
   .agent-messages {
     overflow-y: auto;

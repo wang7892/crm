@@ -590,8 +590,8 @@
     busy.value = true;
     try {
       if (form.type === 'FILE' && !form.id && selectedFile.value) {
-        if (selectedFile.value.size > 20 * 1024 * 1024) {
-          message.warning('文件不能超过 20MB');
+        if (selectedFile.value.size > 50 * 1024 * 1024) {
+          message.warning('文件不能超过 50MB');
           return;
         }
         const uploaded = await uploadAiAgentDatasource(form.name, selectedFile.value, encoding.value);
