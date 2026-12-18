@@ -5,12 +5,18 @@ import org.apache.ibatis.annotations.*;
 import java.util.List;
 
 public interface AiAgentQueryKnowledgeMapper {
-    @Select("SELECT * FROM ai_agent_query_knowledge WHERE organization_id=#{org} ORDER BY update_time DESC,id LIMIT 2001")
+    @Select("SELECT * FROM ai_agent_query_knowledge WHERE organization_id=#{org} AND kind IN ('TERM','SQL_EXAMPLE') ORDER BY update_time DESC,id LIMIT 2001")
     List<Stored> list(String org);
+
+    @Select("SELECT * FROM ai_agent_query_knowledge WHERE organization_id=#{org} AND kind='SKILL' ORDER BY update_time DESC,id LIMIT 101")
+    List<Stored> listSkills(String org);
+
+    @Update("UPDATE ai_agent_query_knowledge SET skill_folder=#{skillFolder} WHERE organization_id=#{organizationId} AND kind='SKILL' AND id=#{id} AND revision=#{revision}")
+    int bindSkillFolder(Stored skill);
 
     @Select("""
             SELECT * FROM ai_agent_query_knowledge
-            WHERE enabled=true AND id>#{afterId}
+            WHERE enabled=true AND kind IN ('TERM','SQL_EXAMPLE') AND id>#{afterId}
               AND (embedding_json IS NULL OR embedding_key IS NULL
                    OR embedding_key<>CASE WHEN kind='TERM' THEN #{termKey} ELSE #{key} END)
             ORDER BY id LIMIT #{limit}

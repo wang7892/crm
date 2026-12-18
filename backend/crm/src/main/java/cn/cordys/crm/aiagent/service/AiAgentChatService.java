@@ -4,7 +4,6 @@ import cn.cordys.common.constants.InternalUserView;
 import cn.cordys.common.constants.PermissionConstants;
 import cn.cordys.common.dto.DeptDataPermissionDTO;
 import cn.cordys.common.service.DataScopeService;
-import cn.cordys.common.util.JSON;
 import cn.cordys.context.OrganizationContext;
 import cn.cordys.crm.aiagent.config.AiAgentLlmProperties;
 import cn.cordys.crm.aiagent.domain.AiAgentMessage;
@@ -43,6 +42,7 @@ public class AiAgentChatService {
     @Resource private AiAgentConversationService conversationService;
     @Resource private AiAgentDatasourceService datasourceService;
     @Resource private AiAgentSqlBotResultService sqlBotResults;
+    @Resource private AiAgentSkillWorkflow skillWorkflow;
 
     public AiAgentChatResponse chat(AiAgentChatRequest request) {
         try (AiAgentProgress progress = AiAgentProgress.captureIfAbsent(); AiAgentLlmUsage usage = AiAgentLlmUsage.begin()) {
@@ -65,7 +65,14 @@ public class AiAgentChatService {
                     if ("REGENERATE".equals(action)) {
                         context.setQueryError(previous.getQueryError());
                         evidence = runQuery(context); response = evidence.getResponse();
-                    } else response = sqlBotResults.analyze(previous, context, "PREDICT".equals(action));
+                    } else {
+                        skillWorkflow.prepareReview(context);
+                        response = sqlBotResults.analyze(previous, context, "PREDICT".equals(action));
+                        if (response.getPredictionTable() != null) {
+                            response.setSkillTemplate(previous.getSkillTemplate());
+                            response.setSkillTemplateHash(previous.getSkillTemplateHash());
+                        }
+                    }
                 } else {
                     if (StringUtils.isBlank(request.getContinueFromMessageId())
                             && request.getQuestion().trim().matches("(?:继续查看|下一页|查看下一页|继续加载)[。！!]?"))
@@ -76,6 +83,7 @@ public class AiAgentChatService {
                 }
             } catch (AiAgentRequestCancelledException e) { throw e; }
               catch (IllegalArgumentException e) { response = failure(e.getMessage(), context); }
+            response.getTools().addAll(context.getSkillToolLogs());
             response.setProcessSteps(AiAgentProgress.finish(StringUtils.isNotBlank(response.getQueryError()))); usage.applyTo(response);
             aiAgentRequestCancellationService.throwIfCancellationRequested(request.getRequestId());
             String mode = Set.of("ANALYSIS", "PREDICT").contains(action) ? action : "QUERY";
@@ -90,7 +98,15 @@ public class AiAgentChatService {
     }
 
     private AiAgentQueryEvidence runQuery(AiAgentContext context) {
-        var response = route(context.getQueryQuestion(), context);
+        if (!aiAgentLlmProperties.isEnabled() || !aiAgentSqlQueryService.isTextToSqlEnabled())
+            throw new IllegalArgumentException("大模型 SQL 查询未开启，请检查模型配置。");
+        if (AiAgentSkill.question(context.getQueryQuestion()).length() > Math.max(100, aiAgentLlmProperties.getMaxInputLength()))
+            throw new IllegalArgumentException("问题过长，请精简后再提问。");
+        var response = skillWorkflow.run(context, this::route);
+        if (context.getContinuation() != null) {
+            context.getContinuation().setSkillTemplate(response.getSkillTemplate());
+            context.getContinuation().setSkillTemplateHash(response.getSkillTemplateHash());
+        }
         var evidence = new AiAgentQueryEvidence(); evidence.setId(UUID.randomUUID().toString());
         evidence.setQuestion(context.getQueryQuestion()); evidence.setQueriedAt(System.currentTimeMillis());
         evidence.setResponse(response); evidence.setData(context.getAnalysisData());
@@ -98,8 +114,6 @@ public class AiAgentChatService {
         return evidence;
     }
     private AiAgentChatResponse route(String question, AiAgentContext context) {
-        if (!aiAgentLlmProperties.isEnabled() || !aiAgentSqlQueryService.isTextToSqlEnabled())
-            return failure("大模型 SQL 查询未开启，请检查模型配置。", context);
         context.setLlmParseAttempted(true);
         ParsedAiAgentQuestion parsed = llmAiAgentQuestionParser.parse(question, context.getLlmProvider(), context);
         context.setLlmParsedQuestion(parsed);
@@ -123,6 +137,12 @@ public class AiAgentChatService {
         if (StringUtils.isBlank(previous.getGeneratedSql())) throw new IllegalArgumentException("此历史结果需要重新查询。");
         context.setQueryQuestion(previous.getQuestion()); context.setTimeWindow(previous.getTimeWindow()); context.setContinuingQuery(true);
         var response = aiAgentSqlQueryService.answer(previous.getGeneratedSql(), context, previous.getPageSize(), previous.getNextOffset());
+        response.setSkillTemplate(previous.getSkillTemplate());
+        response.setSkillTemplateHash(previous.getSkillTemplateHash());
+        if (context.getContinuation() != null) {
+            context.getContinuation().setSkillTemplate(previous.getSkillTemplate());
+            context.getContinuation().setSkillTemplateHash(previous.getSkillTemplateHash());
+        }
         var evidence = new AiAgentQueryEvidence(); evidence.setId(UUID.randomUUID().toString()); evidence.setQuestion(previous.getQuestion());
         evidence.setQueriedAt(System.currentTimeMillis()); evidence.setResponse(response); evidence.setData(context.getAnalysisData());
         evidence.setContinuation(context.getContinuation()); return evidence;
@@ -139,28 +159,9 @@ public class AiAgentChatService {
     public byte[] exportResult(AiAgentChatRequest request) {
         var context = createContext(SessionUtils.getUserId(), OrganizationContext.getOrganizationId(), request);
         var response = aiAgentAuditService.loadQueryResponse(request.getReferenceMessageId(), request.getSessionId(), context);
-        try (var workbook = new org.apache.poi.xssf.usermodel.XSSFWorkbook(); var output = new java.io.ByteArrayOutputStream()) {
-            if (response.getResultTable() != null) writeSheet(workbook, "查询结果", response.getResultTable());
-            if (response.getPredictionTable() != null) writeSheet(workbook, "预测数据", response.getPredictionTable());
-            if (workbook.getNumberOfSheets() == 0) throw new IllegalArgumentException("该记录没有可导出的数据。");
-            workbook.write(output); return output.toByteArray();
-        } catch (java.io.IOException e) { throw new IllegalStateException("导出失败", e); }
+        return skillWorkflow.export(context, response);
     }
-    private void writeSheet(org.apache.poi.xssf.usermodel.XSSFWorkbook workbook, String name, AiAgentResultTable table) {
-        var sheet = workbook.createSheet(name); var header = sheet.createRow(0);
-        for (int i = 0; i < table.getColumns().size(); i++) header.createCell(i).setCellValue(table.getColumns().get(i).label());
-        for (int i = 0; i < table.getRows().size(); i++) {
-            var row = sheet.createRow(i + 1);
-            for (int j = 0; j < table.getColumns().size(); j++) {
-                Object value = table.getRows().get(i).get(table.getColumns().get(j).key());
-                var cell = row.createCell(j);
-                if (value instanceof Number n && Double.isFinite(n.doubleValue()) && n.toString().replaceAll("[^0-9]", "").length() <= 15) cell.setCellValue(n.doubleValue());
-                else if (value instanceof Boolean b) cell.setCellValue(b);
-                else if (value != null) cell.setCellValue(String.valueOf(value));
-            }
-        }
-        sheet.createFreezePane(0, 1);
-    }
+
     private AiAgentToolCallDTO tool(String name, String status, String summary, Long durationMs) {
         var tool = new AiAgentToolCallDTO(); tool.setName(name); tool.setStatus(status); tool.setSummary(summary);
         tool.setDurationMs(durationMs); tool.setEvidenceId("ev_" + name); return tool;

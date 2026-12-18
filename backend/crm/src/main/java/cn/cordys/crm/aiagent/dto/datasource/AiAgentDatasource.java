@@ -22,6 +22,11 @@ public final class AiAgentDatasource {
         @lombok.ToString.Exclude
         @Size(max = 4096) private String password;
         private boolean ssl;
+        private boolean lowVersion;
+        @lombok.ToString.Exclude
+        @Size(max = 2048) private String extraJdbc;
+        @Min(1) @Max(300) private int timeout = 30;
+        @Min(1) @Max(50) private int poolSize = 5;
         private Long revision;
         @Size(max = 60) private List<@Size(max = 256) String> selectedTables = new ArrayList<>();
         private List<Table> metadata = new ArrayList<>();
@@ -62,6 +67,10 @@ public final class AiAgentDatasource {
         private String schema;
         private String username;
         private boolean ssl;
+        private boolean lowVersion;
+        private String extraJdbc;
+        private int timeout = 30;
+        private int poolSize = 5;
         private boolean passwordConfigured;
         private long revision;
         private long updateTime;

@@ -1,10 +1,14 @@
 package cn.cordys.crm.aiagent.service;
 
 import cn.cordys.common.util.JSON;
+import cn.cordys.context.OrganizationContext;
+import cn.cordys.crm.aiagent.config.AiAgentQueryKnowledgeIndexConfig;
 import cn.cordys.crm.aiagent.config.AiAgentQueryKnowledgeProperties;
+import cn.cordys.crm.aiagent.dto.AiAgentContext;
 import cn.cordys.crm.aiagent.dto.knowledge.AiAgentQueryKnowledge.*;
 import cn.cordys.crm.aiagent.mapper.AiAgentQueryKnowledgeMapper;
 import org.springframework.stereotype.Service;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.dao.DataAccessException;
 import lombok.extern.slf4j.Slf4j;
@@ -18,41 +22,90 @@ public class AiAgentQueryKnowledgeService {
     private final AiAgentDatasourceService datasources;
     private final AiAgentQueryKnowledgeEmbedding embedding;
     private final AiAgentQueryKnowledgeProperties properties;
+    private final AiAgentSkillDirectory skills;
 
     public AiAgentQueryKnowledgeService(AiAgentQueryKnowledgeMapper mapper, AiAgentDatasourceService datasources,
-            AiAgentQueryKnowledgeEmbedding embedding, AiAgentQueryKnowledgeProperties properties) {
+            AiAgentQueryKnowledgeEmbedding embedding, AiAgentQueryKnowledgeProperties properties, AiAgentSkillDirectory skills) {
         this.mapper = mapper; this.datasources = datasources; this.embedding = embedding; this.properties = properties;
+        this.skills = skills;
+    }
+
+    @Scheduled(initialDelayString = "${crm.ai-agent.skills.initial-delay-ms:5000}",
+            fixedDelayString = "${crm.ai-agent.skills.poll-ms:15000}",
+            scheduler = AiAgentQueryKnowledgeIndexConfig.SCHEDULER)
+    public void scanSkillDirectory() {
+        try {
+            skills.refresh(OrganizationContext.DEFAULT_ORGANIZATION_ID);
+        } catch (RuntimeException e) {
+            log.warn("Skill directory sync failed, will retry: {}", e.getClass().getSimpleName());
+        }
     }
 
     public List<Item> list(String kind, String org, String user) {
         identity(org, user); kind(kind);
         Set<String> accessible = accessible(org, user);
-        String key = embedding.key(org);
-        return records(org).stream().filter(s -> s.getKind().equals(kind))
+        String key = "SKILL".equals(kind) ? null : embedding.key(org);
+        return records(org, kind).stream().filter(s -> s.getKind().equals(kind))
                 .filter(s -> visible(s, accessible)).map(s -> view(s, key)).toList();
+    }
+
+    public List<SkillDescriptor> skillCatalog(String datasourceId, String org, String user) {
+        identity(org, user);
+        if (datasourceId != null && !datasourceId.isBlank() && !CRM.equals(datasourceId))
+            datasources.get(datasourceId, org, user);
+        return activeSkills(datasourceId, org).stream().map(AiAgentSkill::descriptor).toList();
+    }
+
+    public List<AiAgentSkill> availableSkills(AiAgentContext context) {
+        // The chat context has already authorized the selected datasource.
+        identity(context.getOrganizationId(), context.getUserId());
+        List<AiAgentSkill> skills;
+        try {
+            skills = activeSkills(context.getDatasourceId(), context.getOrganizationId());
+        } catch (DataAccessException | java.io.UncheckedIOException e) {
+            log.warn("Skill storage unavailable, organization={}", context.getOrganizationId());
+            skills = List.of();
+        }
+        return skills;
+    }
+
+    private List<AiAgentSkill> activeSkills(String datasourceId, String org) {
+        String source = datasourceId == null || datasourceId.isBlank() ? CRM : datasourceId;
+        return records(org, "SKILL").stream().filter(Stored::isEnabled)
+                .filter(s -> s.getSkillFileError() == null)
+                .filter(s -> s.isAllDatasources() || strings(s.getDatasourceIdsJson()).contains(source))
+                .map(AiAgentSkill::from).toList();
     }
 
     @Transactional
     public Item save(Item item, String org, String user) {
         identity(org, user);
+        boolean skill = item != null && "SKILL".equals(item.getKind());
+        // Lock before the datasource lookup so the MySQL snapshot includes the previous writer's commit.
+        if (skill) { mapper.ensureLock(org); mapper.lock(org); }
         validate(item, org, user);
-        String modelKey = embedding.key(org);
+        String modelKey = skill ? null : embedding.key(org);
         String embeddingKey = AiAgentQueryKnowledgeIndex.key(item.getKind(), modelKey);
-        String indexJson = AiAgentQueryKnowledgeIndex.embed(item, embedding, org);
-        mapper.ensureLock(org); mapper.lock(org);
+        String indexJson = skill ? null : AiAgentQueryKnowledgeIndex.embed(item, embedding, org);
+        if (!skill) { mapper.ensureLock(org); mapper.lock(org); }
+        List<Stored> all = skill ? skills.refreshLocked(org).stream().filter(s -> s.getId() != null).toList() : records(org);
         Stored previous = item.getId() == null ? null : require(item.getId(), org, user);
         if (previous != null && (!previous.getKind().equals(item.getKind()) || previous.getRevision() != item.getRevision()))
             throw new IllegalArgumentException("知识已被修改，请刷新后重试");
-        List<Stored> all = records(org);
+        if (skill && previous != null) checkFile(currentSkill(previous, all));
+        if (skill && previous == null && all.size() >= 100) throw new IllegalArgumentException("每个组织最多保存 100 个技能");
         if (previous == null && all.size() >= 2000) throw new IllegalArgumentException("每个组织最多保存 2000 条问数知识");
         for (Stored other : all) {
             if (Objects.equals(other.getId(), item.getId()) || !other.getKind().equals(item.getKind())) continue;
+            if (skill && !item.getName().equals(other.getName())) continue;
             Item candidate = view(other, modelKey);
             if (!overlap(item, candidate)) continue;
+            if (skill) throw new IllegalArgumentException("该数据源已有同名技能");
             Set<String> words = words(item); words.retainAll(words(candidate));
             if (!words.isEmpty()) throw new IllegalArgumentException("该作用域已有相同术语、同义词或示例问题");
         }
         Stored value = previous == null ? new Stored() : previous;
+        String oldName = value.getName(), oldContent = value.getContent();
         long now = System.currentTimeMillis();
         if (previous == null) {
             value.setId(UUID.randomUUID().toString().replace("-", "")); value.setOrganizationId(org);
@@ -66,6 +119,7 @@ public class AiAgentQueryKnowledgeService {
         value.setEmbeddingKey(indexJson == null ? null : embeddingKey);
         int changed = previous == null ? mapper.insert(value) : mapper.update(value, item.getRevision());
         if (changed != 1) throw new IllegalArgumentException("知识已被修改，请刷新后重试");
+        if (skill) skills.write(value, oldName, oldContent, all);
         return view(value);
     }
 
@@ -75,6 +129,10 @@ public class AiAgentQueryKnowledgeService {
         if (change == null || change.revision() < 1) throw new IllegalArgumentException("无效版本号");
         mapper.ensureLock(org); mapper.lock(org);
         Stored value = require(id, org, user);
+        if ("SKILL".equals(value.getKind())) {
+            value = currentSkill(value, skills.refreshLocked(org));
+            checkFile(value);
+        }
         if (value.getRevision() != change.revision()) throw new IllegalArgumentException("知识已被修改，请刷新后重试");
         value.setEnabled(change.enabled()); value.setRevision(change.revision() + 1); value.setUpdateTime(System.currentTimeMillis());
         if (mapper.update(value, change.revision()) != 1) throw new IllegalArgumentException("知识已被修改，请刷新后重试");
@@ -86,12 +144,27 @@ public class AiAgentQueryKnowledgeService {
         identity(org, user);
         if (removals == null || removals.isEmpty() || removals.size() > 500) throw new IllegalArgumentException("请选择 1 到 500 条知识");
         mapper.ensureLock(org); mapper.lock(org);
+        List<Stored> refreshed = null;
         for (Removal removal : removals) {
             if (removal == null || removal.revision() < 1) throw new IllegalArgumentException("无效删除请求");
             Stored value = require(removal.id(), org, user);
+            if ("SKILL".equals(value.getKind())) {
+                if (refreshed == null) refreshed = skills.refreshLocked(org);
+                value = currentSkill(value, refreshed);
+            }
             if (value.getRevision() != removal.revision() || mapper.delete(org, removal.id(), removal.revision()) != 1)
                 throw new IllegalArgumentException("知识已被修改，请刷新后重试");
+            if ("SKILL".equals(value.getKind())) skills.remove(value);
         }
+    }
+
+    private static Stored currentSkill(Stored value, List<Stored> refreshed) {
+        return refreshed.stream().filter(s -> value.getId().equals(s.getId())).findFirst()
+                .orElseThrow(() -> new IllegalArgumentException("技能已被修改，请刷新后重试"));
+    }
+
+    private static void checkFile(Stored value) {
+        if (value.getSkillFileError() != null) throw new IllegalArgumentException(value.getSkillFileError());
     }
 
     public Matches retrieve(String question, String datasourceId, String org, String user) {
@@ -223,6 +296,11 @@ public class AiAgentQueryKnowledgeService {
     public void validate(Item item, String org, String user) {
         if (item == null) throw new IllegalArgumentException("知识内容为空");
         kind(item.getKind());
+        if ("SKILL".equals(item.getKind())) {
+            var info = AiAgentSkill.parse(item.getContent()).descriptor();
+            item.setName(info.name());
+            item.setSynonyms(List.of());
+        }
         item.setName(required(item.getName(), 255, "术语名称/问题"));
         item.setContent(required(item.getContent(), "TERM".equals(item.getKind()) ? 6000 : 20000, "描述/SQL"));
         if (item.getRevision() < 0 || item.getId() == null && item.getRevision() != 0) throw new IllegalArgumentException("无效版本号");
@@ -250,6 +328,10 @@ public class AiAgentQueryKnowledgeService {
         return value;
     }
 
+    private List<Stored> records(String org, String kind) {
+        return "SKILL".equals(kind) ? skills.refresh(org) : records(org);
+    }
+
     private List<Stored> records(String org) {
         List<Stored> values = mapper.list(org);
         if (values.size() > 2000) throw new IllegalArgumentException("组织问数知识超过容量限制");
@@ -268,12 +350,24 @@ public class AiAgentQueryKnowledgeService {
     }
 
     private Item view(Stored s) {
-        return view(s, embedding.key(s.getOrganizationId()));
+        return view(s, "SKILL".equals(s.getKind()) ? null : embedding.key(s.getOrganizationId()));
     }
 
     private Item view(Stored s, String key) {
         key = AiAgentQueryKnowledgeIndex.key(s.getKind(), key);
         Item item = new Item(); item.setId(s.getId()); item.setKind(s.getKind()); item.setName(s.getName()); item.setContent(s.getContent());
+        if ("SKILL".equals(s.getKind())) {
+            if (s.getContent() != null) {
+                try {
+                    item.setSkill(AiAgentSkill.from(s).descriptor());
+                } catch (IllegalArgumentException e) {
+                    if (s.getSkillFileError() == null) throw e;
+                }
+            }
+            if (s.getSkillFolder() != null) item.setSkillPath(AiAgentSkillFiles.relative(s.getOrganizationId(), s.getSkillFolder()));
+            item.setSkillFileError(s.getSkillFileError());
+            item.setSkillFileMissing(AiAgentSkillDirectory.missing(s));
+        }
         item.setSynonyms(strings(s.getSynonymsJson())); item.setAllDatasources(s.isAllDatasources());
         item.setDatasourceIds(strings(s.getDatasourceIdsJson())); item.setEnabled(s.isEnabled());
         item.setRevision(s.getRevision()); item.setUpdateTime(s.getUpdateTime());
@@ -316,6 +410,6 @@ public class AiAgentQueryKnowledgeService {
         if (text == null || text.isBlank() || text.strip().length() > max || text.indexOf('\0') >= 0) throw new IllegalArgumentException(label + "不能为空或超过 " + max + " 字符");
         return text.strip();
     }
-    private static void kind(String kind) { if (!Set.of("TERM", "SQL_EXAMPLE").contains(Objects.requireNonNullElse(kind, ""))) throw new IllegalArgumentException("无效知识类型"); }
+    private static void kind(String kind) { if (!Set.of("TERM", "SQL_EXAMPLE", "SKILL").contains(Objects.requireNonNullElse(kind, ""))) throw new IllegalArgumentException("无效知识类型"); }
     private static void identity(String org, String user) { if (org == null || org.isBlank() || user == null || user.isBlank()) throw new IllegalArgumentException("用户与组织不可用"); }
 }

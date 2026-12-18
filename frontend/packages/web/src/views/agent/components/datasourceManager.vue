@@ -146,7 +146,7 @@
             <n-form-item :label="form.type === 'ORACLE' ? '服务名（Service Name）' : '数据库名称'" required
               ><n-input v-model:value="form.database"
             /></n-form-item>
-            <n-form-item v-if="form.type !== 'MYSQL'" label="Schema"
+            <n-form-item v-if="form.type !== 'MYSQL' && form.type !== 'SQLSERVER'" label="Schema"
               ><n-input v-model:value="form.schema" :placeholder="schemaPlaceholder"
             /></n-form-item>
             <n-form-item label="用户名" required
@@ -161,6 +161,42 @@
                 :placeholder="form.id ? '已设置，留空保持不变' : '密码'"
             /></n-form-item>
             <n-form-item label="SSL / TLS"><n-switch v-model:value="form.ssl" /></n-form-item>
+            <template v-if="form.type === 'SQLSERVER'">
+              <n-form-item label="兼容低版本">
+                <div class="low-version-option">
+                  <n-checkbox v-model:checked="form.lowVersion">兼容低版本</n-checkbox>
+                  <span class="field-hint">兼容模式不支持 SSL / TLS</span>
+                </div>
+              </n-form-item>
+              <n-form-item label="额外的数据库连接配置" class="full-field">
+                <n-input
+                  v-model:value="form.extraJdbc"
+                  :maxlength="2000"
+                  placeholder="例如：applicationName=CordysCRM"
+                />
+              </n-form-item>
+              <n-form-item label="Schema" required class="full-field">
+                <div class="schema-field">
+                  <n-select
+                    v-model:value="form.schema"
+                    :options="schemaOptions"
+                    filterable
+                    tag
+                    placeholder="请选择或输入 Schema"
+                    aria-label="Schema"
+                  />
+                  <n-button :loading="fetchingSchemas" :disabled="busy || fetchingSchemas" @click="fetchSchemas">
+                    <template #icon><AddOutline /></template>获取 Schema
+                  </n-button>
+                </div>
+              </n-form-item>
+              <n-form-item label="连接超时（秒）" required>
+                <n-input-number v-model:value="form.timeout" :min="1" :max="300" :precision="0" class="full-width" />
+              </n-form-item>
+              <n-form-item label="连接池大小" required>
+                <n-input-number v-model:value="form.poolSize" :min="1" :max="50" :precision="0" class="full-width" />
+              </n-form-item>
+            </template>
           </template>
           <template v-else>
             <n-form-item label="文件" required class="full-field">
@@ -302,7 +338,11 @@
       <template #footer>
         <div class="wizard-footer">
           <div class="connection-status">
-            <n-button v-if="step === 2 && form.type !== 'FILE'" :loading="busy" :disabled="busy" @click="testConnection"
+            <n-button
+              v-if="step === 2 && form.type !== 'FILE'"
+              :loading="busy"
+              :disabled="busy || fetchingSchemas"
+              @click="testConnection"
               >测试连接</n-button
             >
             <span v-if="connected && step === 2" class="test-success">连接成功</span>
@@ -310,7 +350,14 @@
           <div class="footer-actions">
             <n-button :disabled="busy" @click="closeWizard">取消</n-button>
             <n-button v-if="step > (form.id ? 2 : 1) && canManage" :disabled="busy" @click="step -= 1">上一步</n-button>
-            <n-button v-if="step < 3" type="primary" :loading="busy" @click="nextStep">下一步</n-button>
+            <n-button
+              v-if="step < 3"
+              type="primary"
+              :loading="busy"
+              :disabled="busy || fetchingSchemas"
+              @click="nextStep"
+              >下一步</n-button
+            >
             <n-button
               v-else-if="canManage"
               type="primary"
@@ -376,6 +423,7 @@
 
   import {
     deleteAiAgentDatasource,
+    getAiAgentDatasourceSchemas,
     getAiAgentDatasourceTables,
     saveAiAgentDatasource,
     testAiAgentDatasource,
@@ -410,16 +458,57 @@
   const step = ref(1);
   const busy = ref(false);
   const connected = ref(false);
+  const fetchingSchemas = ref(false);
+  const schemas = ref<string[]>([]);
+  let schemaRequestId = 0;
+  let configurationVersion = 0;
   const selectedFile = ref<File | null>(null);
   const fileInput = ref<HTMLInputElement>();
   const encoding = ref('UTF-8');
   const draftId = ref<string>();
-  const form = reactive<AiAgentDatasourceConfig>({ name: '', type: 'MYSQL', port: 3306, selectedTables: [] });
+  const form = reactive<AiAgentDatasourceConfig>({
+    name: '',
+    type: 'MYSQL',
+    port: 3306,
+    selectedTables: [],
+    lowVersion: false,
+    extraJdbc: '',
+    timeout: 30,
+    poolSize: 5,
+  });
+  const connectionSettings = computed(() => [
+    form.id,
+    form.type,
+    form.host,
+    form.port,
+    form.database,
+    form.username,
+    form.password,
+    form.ssl,
+    form.lowVersion,
+    form.extraJdbc,
+    form.timeout,
+    form.poolSize,
+  ]);
   watch(
-    () => [form.type, form.host, form.port, form.database, form.schema, form.username, form.password, form.ssl],
+    connectionSettings,
     () => {
+      schemaRequestId += 1;
+      schemas.value = [];
+      fetchingSchemas.value = false;
+    },
+    { flush: 'sync' }
+  );
+  watch(
+    () => [...connectionSettings.value, form.schema],
+    () => {
+      configurationVersion += 1;
       connected.value = false;
-    }
+    },
+    { flush: 'sync' }
+  );
+  const schemaOptions = computed(() =>
+    [...new Set([...schemas.value, ...(form.schema ? [form.schema] : [])])].map((value) => ({ label: value, value }))
   );
   const tables = ref<AiAgentDatasourceTable[]>([]);
   const tableSearch = ref('');
@@ -499,6 +588,10 @@
       username: '',
       password: '',
       ssl: false,
+      lowVersion: false,
+      extraJdbc: '',
+      timeout: 30,
+      poolSize: 5,
       selectedTables: [],
       relations: [],
     });
@@ -519,11 +612,21 @@
     form.type = type;
     form.port = types.find((t) => t.value === type)?.port;
     form.schema = '';
+    if (type === 'SQLSERVER') form.schema = 'dbo';
     connected.value = false;
   }
   function openEdit(source: AiAgentDatasourceItem, selectTables: boolean) {
     reset();
-    Object.assign(form, { ...source, password: '', selectedTables: [...source.selectedTables] });
+    Object.assign(form, {
+      ...source,
+      lowVersion: source.lowVersion ?? false,
+      extraJdbc: source.extraJdbc ?? '',
+      timeout: source.timeout ?? 30,
+      poolSize: source.poolSize ?? 5,
+      schema: source.schema || (source.type === 'SQLSERVER' ? 'dbo' : ''),
+      password: '',
+      selectedTables: [...source.selectedTables],
+    });
     tables.value = JSON.parse(JSON.stringify(source.tables));
     form.relations = JSON.parse(JSON.stringify(source.relations || []));
     step.value = selectTables || !canManage.value ? 3 : 2;
@@ -545,14 +648,34 @@
       }
     }
     showWizard.value = false;
+    schemaRequestId += 1;
+    fetchingSchemas.value = false;
   }
   function onFileChange(event: Event) {
     selectedFile.value = (event.target as HTMLInputElement).files?.[0] || null;
   }
-  function validConfig() {
+  function validConfig(requireSchema = true) {
     if (!form.name.trim()) {
       message.warning('请输入数据源名称');
       return false;
+    }
+    if (form.type === 'SQLSERVER') {
+      if (form.lowVersion && form.ssl) {
+        message.warning('兼容低版本不能同时启用 SSL / TLS，请关闭兼容低版本后使用加密连接');
+        return false;
+      }
+      if (requireSchema && !form.schema?.trim()) {
+        message.warning('请选择或输入 Schema');
+        return false;
+      }
+      if (!Number.isInteger(form.timeout) || !form.timeout || form.timeout < 1 || form.timeout > 300) {
+        message.warning('连接超时请输入 1 至 300 秒的整数');
+        return false;
+      }
+      if (!Number.isInteger(form.poolSize) || !form.poolSize || form.poolSize < 1 || form.poolSize > 50) {
+        message.warning('连接池大小请输入 1 至 50 的整数');
+        return false;
+      }
     }
     if (
       form.type !== 'FILE' &&
@@ -567,12 +690,34 @@
     }
     return true;
   }
+  async function fetchSchemas() {
+    if (!validConfig(false)) return;
+    const requestId = ++schemaRequestId;
+    fetchingSchemas.value = true;
+    try {
+      const available = await getAiAgentDatasourceSchemas({ ...form });
+      if (requestId !== schemaRequestId || !showWizard.value || step.value !== 2) return;
+      schemas.value = [...new Set(available)];
+      if (!available.length) {
+        message.warning('当前数据库没有可访问的 Schema');
+      } else if (!form.schema || !available.includes(form.schema)) {
+        form.schema = available.includes('dbo') ? 'dbo' : available[0];
+      }
+    } catch {
+      // The shared API client displays connection errors; retain the entered settings.
+    } finally {
+      if (requestId === schemaRequestId) fetchingSchemas.value = false;
+    }
+  }
   async function testConnection() {
-    if (!validConfig()) return;
+    if (fetchingSchemas.value) return;
+    if (!validConfig(false)) return;
+    const version = configurationVersion;
     busy.value = true;
     connected.value = false;
     try {
       await testAiAgentDatasource({ ...form });
+      if (version !== configurationVersion || !showWizard.value) return;
       connected.value = true;
       message.success('连接成功');
     } catch {
@@ -582,11 +727,13 @@
     }
   }
   async function nextStep() {
+    if (fetchingSchemas.value || busy.value) return;
     if (step.value === 1) {
       step.value = 2;
       return;
     }
     if (!validConfig()) return;
+    const version = configurationVersion;
     busy.value = true;
     try {
       if (form.type === 'FILE' && !form.id && selectedFile.value) {
@@ -600,6 +747,7 @@
         tables.value = uploaded.tables;
       } else {
         const inspected = await getAiAgentDatasourceTables({ ...form });
+        if (version !== configurationVersion) return;
         inspected.forEach((table) => {
           const old = tables.value.find((t) => t.name === table.name);
           if (old) {
@@ -806,7 +954,7 @@
     overflow: auto;
     margin-top: 28px;
     min-height: 350px;
-    max-height: min(64vh, 650px);
+    max-height: min(64vh, 800px);
   }
   .type-grid {
     display: grid;
@@ -846,6 +994,24 @@
   }
   .full-width {
     width: 100%;
+  }
+  .schema-field {
+    display: flex;
+    width: 100%;
+    gap: 12px;
+  }
+  .schema-field > .n-select {
+    min-width: 0;
+    flex: 1;
+  }
+  .low-version-option {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .field-hint {
+    font-size: 12px;
+    color: var(--text-n3, #68717e);
   }
   .uploaded-file {
     display: flex;

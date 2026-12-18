@@ -1,4 +1,4 @@
-import type { QueryKnowledgeItem, QueryKnowledgeKind, QueryKnowledgeMatches } from './queryKnowledge';
+import type { AiAgentSkill, QueryKnowledgeItem, QueryKnowledgeKind, QueryKnowledgeMatches } from './queryKnowledge';
 import type { CordysAxios } from '@lib/shared/api/http/Axios';
 import {
   AiAgentAttachmentChatUrl,
@@ -102,6 +102,7 @@ export interface AiAgentChatResult {
   reasoningContent?: string;
   resultTable?: AiAgentResultTable;
   predictionTable?: AiAgentResultTable;
+  skillTemplate?: string;
   recommendedQuestions?: string[];
   queryQuestion?: string;
   queryError?: string;
@@ -509,6 +510,10 @@ export interface AiAgentDatasourceConfig {
   username?: string;
   password?: string;
   ssl?: boolean;
+  lowVersion?: boolean;
+  extraJdbc?: string;
+  timeout?: number | null;
+  poolSize?: number | null;
   selectedTables: string[];
   revision?: number;
   metadata?: AiAgentDatasourceTable[];
@@ -527,6 +532,9 @@ export interface AiAgentDatasourceItem extends AiAgentDatasourceConfig {
 
 export default function useAiAgentApi(CDR: CordysAxios) {
   const queryKnowledgeUrl = '/ai-agent/query-knowledge';
+  function getAiAgentSkills(datasourceId?: string) {
+    return CDR.get<AiAgentSkill[]>({ url: `${queryKnowledgeUrl}/skills`, params: { datasourceId } });
+  }
   function getQueryKnowledge(kind: QueryKnowledgeKind) {
     return CDR.get<QueryKnowledgeItem[]>({ url: queryKnowledgeUrl, params: { kind } });
   }
@@ -579,6 +587,9 @@ export default function useAiAgentApi(CDR: CordysAxios) {
   }
   function getAiAgentDatasourceTables(data: AiAgentDatasourceConfig) {
     return CDR.post<AiAgentDatasourceTable[]>({ url: `${datasourceUrl}/tables`, data });
+  }
+  function getAiAgentDatasourceSchemas(data: AiAgentDatasourceConfig) {
+    return CDR.post<string[]>({ url: `${datasourceUrl}/schemas`, data });
   }
   function deleteAiAgentDatasource(id: string) {
     return CDR.delete<void>({ url: `${datasourceUrl}/${id}` });
@@ -777,6 +788,7 @@ export default function useAiAgentApi(CDR: CordysAxios) {
 
   return {
     getQueryKnowledge,
+    getAiAgentSkills,
     saveQueryKnowledge,
     enableQueryKnowledge,
     deleteQueryKnowledge,
@@ -787,6 +799,7 @@ export default function useAiAgentApi(CDR: CordysAxios) {
     saveAiAgentDatasource,
     testAiAgentDatasource,
     getAiAgentDatasourceTables,
+    getAiAgentDatasourceSchemas,
     deleteAiAgentDatasource,
     uploadAiAgentDatasource,
     chatAiAgent,

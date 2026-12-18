@@ -1,6 +1,8 @@
 package cn.cordys.crm.aiagent.service;
 
 import cn.cordys.common.util.JSON;
+import cn.cordys.context.OrganizationContext;
+import cn.cordys.crm.aiagent.dto.AiAgentContext;
 import cn.cordys.crm.aiagent.config.AiAgentQueryKnowledgeProperties;
 import cn.cordys.crm.aiagent.dto.datasource.AiAgentDatasource.View;
 import cn.cordys.crm.aiagent.dto.knowledge.AiAgentQueryKnowledge.*;
@@ -21,6 +23,8 @@ import org.springframework.transaction.interceptor.TransactionProxyFactoryBean;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.*;
 
 import static org.assertj.core.api.Assertions.*;
@@ -28,6 +32,8 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 class AiAgentQueryKnowledgeTest {
+    @org.junit.jupiter.api.io.TempDir Path skillRoot;
+    private AiAgentSkillDirectory directory;
     private AiAgentQueryKnowledgeMapper mapper;
     private AiAgentDatasourceService sources;
     private AiAgentQueryKnowledgeEmbedding embedding;
@@ -39,9 +45,11 @@ class AiAgentQueryKnowledgeTest {
         JdbcDataSource ds = new JdbcDataSource();
         ds.setURL("jdbc:h2:mem:knowledge_" + UUID.randomUUID() + ";MODE=MySQL;DB_CLOSE_DELAY=-1");
         try (var input = getClass().getClassLoader().getResourceAsStream("migration/1.6.0/ddl/V1.6.0_54__ai_agent_query_knowledge.sql");
+             var folders = getClass().getClassLoader().getResourceAsStream("migration/1.6.0/ddl/V1.6.0_56__ai_agent_skill_folder.sql");
              var db = ds.getConnection(); var sql = db.createStatement()) {
             assertThat(input).isNotNull();
             sql.execute(new String(input.readAllBytes(), StandardCharsets.UTF_8));
+            sql.execute(new String(Objects.requireNonNull(folders).readAllBytes(), StandardCharsets.UTF_8));
         }
         Configuration config = new Configuration(new Environment("test", new SpringManagedTransactionFactory(), ds));
         config.setMapUnderscoreToCamelCase(true); config.addMapper(AiAgentQueryKnowledgeMapper.class);
@@ -63,7 +71,8 @@ class AiAgentQueryKnowledgeTest {
         when(sources.list("org", "other")).thenReturn(List.of());
         when(sources.get(eq("private"), anyString(), anyString())).thenThrow(new IllegalArgumentException("无权访问"));
         var tx = new DataSourceTransactionManager(ds);
-        service = transactional(new AiAgentQueryKnowledgeService(mapper, sources, embedding, properties), tx);
+        directory = transactional(new AiAgentSkillDirectory(mapper, new AiAgentSkillFiles(skillRoot.toString(), "")), tx);
+        service = transactional(new AiAgentQueryKnowledgeService(mapper, sources, embedding, properties, directory), tx);
         files = transactional(new AiAgentQueryKnowledgeFiles(service, sources), tx);
     }
 
@@ -85,6 +94,253 @@ class AiAgentQueryKnowledgeTest {
 
     private cn.cordys.crm.aiagent.dto.knowledge.AiAgentQueryKnowledge.Item example(String question, String sql, String source) {
         var item = term(question, false, source); item.setKind("SQL_EXAMPLE"); item.setContent(sql); return item;
+    }
+
+    private static final String DEFAULT = OrganizationContext.DEFAULT_ORGANIZATION_ID;
+
+    private void applySkill(AiAgentContext context) {
+        var planner = new AiAgentSkillPlanner(mock(AiAgentLlmClient.class),
+                new AiAgentSkillFiles(skillRoot.toString(), ""), mock(AiAgentSkillRemoteTools.class));
+        planner.prepare(service.availableSkills(context), context, false);
+    }
+
+    private String markdown(String name, String body) {
+        return "---\nname: " + name + "\ndescription: 订单分析\ntriggers: [订单金额]\n---\n" + body;
+    }
+
+    private cn.cordys.crm.aiagent.dto.knowledge.AiAgentQueryKnowledge.Item skill(String name, String source) {
+        var result = term(name, false, source);
+        result.setKind("SKILL");
+        result.setContent(markdown(name, "按订单口径统计"));
+        return result;
+    }
+
+    @Test void copiedFilesAreAvailableOnNextQuestionAndExternalEditsDoNotNeedRestart() throws Exception {
+        var path = Files.createDirectories(skillRoot.resolve("orders")).resolve("SKILL.md");
+        Files.writeString(path, markdown("orders", "只统计已发货订单。"));
+        var context = new AiAgentContext();
+        context.setOrganizationId(DEFAULT);
+        context.setUserId("user");
+        context.setQueryQuestion("这个季度的订单金额");
+        applySkill(context);
+        assertThat(context.getSkillPrompt()).contains("只统计已发货订单");
+        var first = service.list("SKILL", DEFAULT, "user").getFirst();
+        assertThat(first.getSkillPath()).isEqualTo("orders/SKILL.md");
+        assertThat(first.getRevision()).isOne();
+        assertThat(first.isAllDatasources()).isTrue();
+        assertThat(service.skillCatalog(null, "989", "user")).isEmpty();
+        Files.writeString(path, markdown("orders", "只统计已付款订单。"));
+        context.setQueryQuestion("$orders 季度数据");
+        applySkill(context);
+        assertThat(context.getSkillPrompt()).contains("只统计已付款订单").doesNotContain("已发货");
+        var current = service.list("SKILL", DEFAULT, "user").getFirst();
+        assertThat(current.getId()).isEqualTo(first.getId());
+        assertThat(current.getRevision()).isEqualTo(2);
+        assertThat(current.getContent()).isEqualTo(Files.readString(path));
+        assertThat(mapper.list(DEFAULT)).isEmpty();
+        assertThat(mapper.pendingIndexes("m", "t", "", 10)).isEmpty();
+    }
+
+    @Test void codexPolicyIsReloadedAndAWebRenamePreservesPackageFiles() throws Exception {
+        var saved = service.save(skill("orders", "CRM"), DEFAULT, "user");
+        var dir = skillRoot.resolve("orders");
+        var policy = Files.createDirectories(dir.resolve("agents")).resolve("openai.yaml");
+        Files.writeString(policy, "policy:\n  allow_implicit_invocation: false\n");
+        Files.writeString(Files.createDirectories(dir.resolve("references")).resolve("rules.md"), "口径");
+        assertThat(service.skillCatalog(null, DEFAULT, "user").getFirst().manualOnly()).isTrue();
+        saved.setContent(markdown("renamed", "请按口径统计"));
+        saved = service.save(saved, DEFAULT, "user");
+        assertThat(saved.getSkillPath()).isEqualTo("orders/SKILL.md");
+        assertThat(saved.getSkill().manualOnly()).isTrue();
+        assertThat(Files.readString(dir.resolve("references/rules.md"))).isEqualTo("口径");
+        assertThat(service.skillCatalog(null, DEFAULT, "user").getFirst().name()).isEqualTo("renamed");
+        Files.writeString(policy, "policy:\n  allow_implicit_invocation: true\n");
+        assertThat(service.skillCatalog(null, DEFAULT, "user").getFirst().manualOnly()).isFalse();
+        Files.writeString(policy, "policy: [");
+        assertThat(service.skillCatalog(null, DEFAULT, "user").getFirst().manualOnly()).isTrue();
+    }
+
+    @Test void pageCreatesRenamesAndDeletesOnlyManagedMarkdownAndPreservesOtherFiles() throws Exception {
+        var saved = service.save(skill("orders", "CRM"), DEFAULT, "user");
+        var original = skillRoot.resolve("orders/SKILL.md");
+        assertThat(Files.readString(original)).isEqualTo(saved.getContent());
+        Path attachment = Files.writeString(original.resolveSibling("notes.txt"), "保留");
+        saved.setContent(markdown("orders", "只看合同"));
+        saved = service.save(saved, DEFAULT, "user");
+        assertThat(Files.readString(original)).contains("只看合同");
+        saved.setContent(markdown("contracts", "合同明细"));
+        saved = service.save(saved, DEFAULT, "user");
+        assertThat(saved.getSkillPath()).isEqualTo("contracts/SKILL.md");
+        assertThat(original).doesNotExist();
+        assertThat(Files.readString(attachment)).isEqualTo("保留");
+        assertThat(Files.readString(skillRoot.resolve(saved.getSkillPath()))).contains("合同明细");
+        service.delete(List.of(new Removal(saved.getId(), saved.getRevision())), DEFAULT, "user");
+        assertThat(skillRoot.resolve("contracts")).doesNotExist();
+        assertThat(service.list("SKILL", DEFAULT, "user")).isEmpty();
+    }
+
+    @Test void externalChangeWinsOverStaleSaveDeleteAndToggleWithoutResettingScope() throws Exception {
+        var saved = service.save(skill("orders", "db"), "org", "user");
+        assertThat(saved.getSkillPath()).startsWith(".organizations/");
+        var path = skillRoot.resolve(saved.getSkillPath());
+        var disabled = service.enable(saved.getId(), new Change(1, false), "org", "user");
+        Files.writeString(path, markdown("orders", "外部编辑"));
+        assertThatThrownBy(() -> service.save(disabled, "org", "user")).hasMessageContaining("刷新");
+        assertThatThrownBy(() -> service.delete(List.of(new Removal(saved.getId(), 2)), "org", "user")).hasMessageContaining("刷新");
+        assertThatThrownBy(() -> service.enable(saved.getId(), new Change(2, true), "org", "user")).hasMessageContaining("刷新");
+        assertThat(Files.readString(path)).contains("外部编辑");
+        var changed = service.list("SKILL", "org", "user").getFirst();
+        assertThat(changed.getRevision()).isEqualTo(3);
+        assertThat(changed.isEnabled()).isFalse();
+        assertThat(changed.getDatasourceIds()).containsExactly("db");
+        var moved = path.getParent().resolveSibling("renamed");
+        Files.move(path.getParent(), moved);
+        var reloaded = service.list("SKILL", "org", "user").getFirst();
+        assertThat(reloaded.getSkillPath()).endsWith("/renamed/SKILL.md");
+        assertThat(reloaded.getId()).isEqualTo(saved.getId());
+        assertThat(reloaded.isEnabled()).isFalse();
+        assertThat(service.skillCatalog("db", "org", "user")).isEmpty();
+        assertThat(service.skillCatalog(null, DEFAULT, "user")).isEmpty();
+    }
+
+    @Test void unreadableInvalidOrMissingFilesAreIsolatedUntilRepaired() throws Exception {
+        var good = service.save(skill("good", "CRM"), DEFAULT, "user");
+        var broken = service.save(skill("broken", "CRM"), DEFAULT, "user");
+        var path = skillRoot.resolve(broken.getSkillPath());
+        Files.writeString(path, "尚未保存完整");
+        var another = Files.createDirectories(skillRoot.resolve("other")).resolve("SKILL.md");
+        Files.write(another, new byte[] { (byte) 0xFF });
+        assertThat(service.skillCatalog(null, DEFAULT, "user")).extracting(SkillDescriptor::name).containsExactly("good");
+        var items = service.list("SKILL", DEFAULT, "user");
+        assertThat(items).filteredOn(i -> i.getSkillFileError() != null).hasSize(2);
+        assertThat(items).filteredOn(i -> i.getId() == null).singleElement()
+                .satisfies(i -> assertThat(i.getSkillPath()).isEqualTo("other/SKILL.md"));
+        assertThatThrownBy(() -> service.save(broken, DEFAULT, "user")).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> service.delete(List.of(new Removal(broken.getId(), broken.getRevision())), DEFAULT, "user"))
+                .hasMessageContaining("修复");
+        assertThat(Files.readString(path)).isEqualTo("尚未保存完整");
+        Files.delete(path);
+        assertThat(service.skillCatalog(null, DEFAULT, "user")).hasSize(1);
+        assertThat(service.list("SKILL", DEFAULT, "user")).filteredOn(i -> i.isSkillFileMissing())
+                .extracting(i -> i.getName()).containsExactly("broken");
+        Files.writeString(path, markdown("broken", "已恢复"));
+        Files.writeString(another, markdown("other", "新增技能"));
+        assertThat(service.skillCatalog(null, DEFAULT, "user")).hasSize(3);
+        assertThat(mapper.get(DEFAULT, broken.getId()).getContent()).contains("已恢复");
+        assertThat(mapper.get(DEFAULT, good.getId()).getRevision()).isOne();
+    }
+
+    @Test void onlyTheMissingFileRecordIsRemovedAndUnrelatedMaterialSurvives() throws Exception {
+        var skill = service.save(skill("orders", "CRM"), DEFAULT, "user");
+        Path file = skillRoot.resolve(skill.getSkillPath());
+        Files.delete(file);
+        Path notes = Files.writeString(file.resolveSibling("notes.txt"), "保留");
+        service.delete(List.of(new Removal(skill.getId(), skill.getRevision())), DEFAULT, "user");
+        assertThat(Files.readString(notes)).isEqualTo("保留");
+        assertThat(mapper.listSkills(DEFAULT)).isEmpty();
+        assertThat(service.list("SKILL", DEFAULT, "user")).isEmpty();
+    }
+
+    @Test void organizationPathsAreIsolatedAndFileOnlyChangesCannotTakeOverAnotherScope() throws Exception {
+        var saved = service.save(skill("orders", "CRM"), "234567", "user");
+        assertThat(saved.getSkillPath()).isEqualTo(".organizations/234567/orders/SKILL.md");
+        var local = service.save(skill("orders", "CRM"), DEFAULT, "user");
+        assertThat(local.getSkillPath()).isEqualTo("orders/SKILL.md");
+        var path = skillRoot.resolve(saved.getSkillPath());
+        Files.writeString(path, markdown("orders", "第二组织口径"));
+        assertThat(service.list("SKILL", "234567", "user").getFirst().getContent()).contains("第二组织口径");
+        assertThat(service.list("SKILL", DEFAULT, "user").getFirst().getContent()).doesNotContain("第二组织口径");
+        assertThat(AiAgentSkillFiles.relative("../escape", "orders")).doesNotContain("..").startsWith(".organizations/id-");
+        assertThat(AiAgentSkillFiles.validFolder("../escape")).isFalse();
+        assertThat(AiAgentSkillFiles.validFolder("COM1")).isFalse();
+    }
+
+    @Test void copiedExamplesLoadThroughTheRealParserWhenRunningFromSource() throws Exception {
+        var examples = Path.of("../../skills").toAbsolutePath().normalize();
+        if (!Files.isDirectory(examples)) return; // Docker build contexts exclude site-specific skills.
+        var scenarios = Map.of("sales-analysis", "销售分析", "customer-profile", "客户画像",
+                "order-analysis", "订单履约", "inventory-analysis", "库存预警");
+        for (String name : scenarios.keySet()) {
+            var input = examples.resolve(name).resolve("SKILL.md");
+            if (!Files.isRegularFile(input)) return;
+            Files.copy(input, Files.createDirectories(skillRoot.resolve(name)).resolve("SKILL.md"));
+        }
+        service.scanSkillDirectory();
+        assertThat(mapper.listSkills(DEFAULT)).hasSize(4);
+        var context = new AiAgentContext();
+        context.setUserId("user");
+        context.setOrganizationId(DEFAULT);
+        scenarios.forEach((name, question) -> {
+            context.setQueryQuestion(question);
+            applySkill(context);
+            assertThat(context.getSkillPrompt()).contains(name);
+        });
+    }
+
+    @Test void firstScanExportsLegacyRowsWithoutOverwritingACopiedSkill() throws Exception {
+        var old = new Stored();
+        old.setId("legacy");
+        old.setOrganizationId(DEFAULT);
+        old.setKind("SKILL");
+        old.setName("orders");
+        old.setContent(markdown("orders", "数据库旧内容"));
+        old.setAllDatasources(false);
+        old.setDatasourceIdsJson("[\"CRM\"]");
+        old.setSynonymsJson("[]");
+        old.setEnabled(false);
+        old.setRevision(8);
+        old.setCreateUser("admin");
+        mapper.insert(old);
+        Path local = Files.createDirectories(skillRoot.resolve("orders")).resolve("SKILL.md");
+        Files.writeString(local, markdown("orders", "用户现有文件"));
+        service.scanSkillDirectory();
+        service.scanSkillDirectory();
+        assertThat(Files.readString(local)).contains("用户现有文件");
+        var exported = mapper.get(DEFAULT, "legacy");
+        assertThat(exported.getRevision()).isEqualTo(8);
+        assertThat(exported.isEnabled()).isFalse();
+        assertThat(Files.readString(skillRoot.resolve(exported.getSkillFolder()).resolve("SKILL.md"))).contains("数据库旧内容");
+        assertThat(service.skillCatalog(null, DEFAULT, "user")).isEmpty();
+        assertThat(mapper.listSkills(DEFAULT)).hasSize(1);
+    }
+
+    @Test void sameNameForSeparateSourcesAndRollbackNeverOverwriteTheOtherFile() throws Exception {
+        var first = service.save(skill("sales", "CRM"), "org", "user");
+        var second = service.save(skill("sales", "db"), "org", "user");
+        assertThat(second.getSkillPath()).isNotEqualTo(first.getSkillPath());
+        assertThatThrownBy(() -> service.delete(List.of(new Removal(first.getId(), 1),
+                new Removal(second.getId(), 999)), "org", "user")).hasMessageContaining("刷新");
+        assertThat(Files.readString(skillRoot.resolve(first.getSkillPath()))).isEqualTo(first.getContent());
+        assertThat(Files.readString(skillRoot.resolve(second.getSkillPath()))).isEqualTo(second.getContent());
+        assertThat(service.list("SKILL", "org", "user")).hasSize(2);
+        service.delete(List.of(new Removal(first.getId(), 1)), "org", "user");
+        assertThat(service.skillCatalog(null, "org", "user")).isEmpty();
+        assertThat(service.skillCatalog("db", "org", "user")).hasSize(1);
+    }
+
+    @Test void skillsUseRevisionAndDatasourceBoundariesAndStayOutsideKnowledgeIndexes() {
+        var skill = term("ignored", false, "db");
+        skill.setKind("SKILL");
+        skill.setContent("---\nname: revenue\ndescription: 销售分析\ntriggers: [销售额, 回款额]\n---\n排除作废订单。");
+        var saved = service.save(skill, "org", "user");
+        assertThat(saved.getName()).isEqualTo("revenue");
+        assertThat(saved.getSkill().description()).isEqualTo("销售分析");
+        assertThat(service.skillCatalog("db", "org", "user")).singleElement().satisfies(d ->
+                assertThat(d.triggers()).containsExactly("销售额", "回款额"));
+        assertThat(service.skillCatalog(null, "org", "user")).isEmpty();
+        assertThat(service.skillCatalog("db", "org-copy", "user")).isEmpty();
+        assertThatThrownBy(() -> service.skillCatalog("private", "org", "user")).isInstanceOf(IllegalArgumentException.class);
+        assertThat(service.list("SKILL", "org", "other")).isEmpty();
+        assertThatThrownBy(() -> service.save(skill, "org", "user")).hasMessageContaining("同名技能");
+        assertThat(mapper.list("org")).isEmpty();
+        assertThat(mapper.pendingIndexes("model", "terms", "", 10)).isEmpty();
+        assertThat(service.retrieve("销售额", "db", "org", "user")).isEqualTo(Matches.empty());
+        verify(embedding, never()).embed(anyString(), anyString());
+        var disabled = service.enable(saved.getId(), new Change(1, false), "org", "user");
+        assertThat(service.skillCatalog("db", "org", "user")).isEmpty();
+        assertThatThrownBy(() -> service.save(saved, "org", "user")).hasMessageContaining("刷新");
+        service.delete(List.of(new Removal(saved.getId(), disabled.getRevision())), "org", "user");
+        assertThat(service.list("SKILL", "org", "user")).isEmpty();
     }
 
     @Test void reindexAdvancesPastFailedBatchesAndKeepsOrganizationIsolation() {
@@ -376,7 +632,7 @@ class AiAgentQueryKnowledgeTest {
     @Test void storageFailuresFailOpenButPermissionsDoNot() {
         var broken = mock(AiAgentQueryKnowledgeMapper.class);
         when(broken.list("org")).thenThrow(new org.springframework.dao.DataAccessResourceFailureException("offline"));
-        var fallback = new AiAgentQueryKnowledgeService(broken, sources, embedding, properties);
+        var fallback = new AiAgentQueryKnowledgeService(broken, sources, embedding, properties, directory);
         assertThat(fallback.retrieve("品种", "CRM", "org", "user").terms()).isEmpty();
         assertThatThrownBy(() -> fallback.retrieve("品种", "private", "org", "user")).hasMessage("无权访问");
     }

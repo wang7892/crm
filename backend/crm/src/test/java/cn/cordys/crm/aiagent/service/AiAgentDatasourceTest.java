@@ -79,6 +79,58 @@ class AiAgentDatasourceTest {
                 .hasMessageContaining("选中的表");
     }
 
+    @Test void staleFieldsFromUnselectedTablesDoNotBlockSavingSelectedDescriptions() throws Exception {
+        var connector = mock(AiAgentDatasourceConnections.class);
+        var service = new AiAgentDatasourceService(mapper, connector, secrets, imports);
+        Table selected = new Table(); selected.setName("orders");
+        Column liveColumn = new Column(); liveColumn.setName("order_no"); liveColumn.setType("VARCHAR");
+        selected.setColumns(List.of(liveColumn));
+        Table unselected = new Table(); unselected.setName("legacy_table");
+        Column currentColumn = new Column(); currentColumn.setName("current_column");
+        unselected.setColumns(List.of(currentColumn));
+        when(connector.inspect(any())).thenReturn(new ArrayList<>(List.of(selected, unselected)));
+
+        Table edit = new Table(); edit.setName("orders"); edit.setComment("销售订单");
+        Column description = new Column(); description.setName("order_no"); description.setComment("订单编号");
+        edit.setColumns(List.of(description));
+        Table stale = new Table(); stale.setName("legacy_table"); stale.setComment("历史资料说明");
+        Column removed = new Column(); removed.setName("removed_column");
+        Column retained = new Column(); retained.setName("current_column"); retained.setComment("保留的字段说明");
+        stale.setColumns(List.of(removed, retained));
+        Table dropped = new Table(); dropped.setName("dropped_table"); dropped.setColumns(List.of(removed));
+        Config config = database("SQLSERVER"); config.setSelectedTables(List.of("orders"));
+        config.setMetadata(List.of(edit, stale, dropped));
+
+        View saved = service.save(config, "org", "user");
+
+        assertThat(saved.getSelectedTables()).containsExactly("orders");
+        Table savedOrders = saved.getTables().stream().filter(t -> "orders".equals(t.getName())).findFirst().orElseThrow();
+        assertThat(savedOrders.getComment()).isEqualTo("销售订单");
+        assertThat(savedOrders.getColumns().getFirst().getComment()).isEqualTo("订单编号");
+        Table savedLegacy = saved.getTables().stream().filter(t -> "legacy_table".equals(t.getName())).findFirst().orElseThrow();
+        assertThat(savedLegacy.getComment()).isEqualTo("历史资料说明");
+        assertThat(savedLegacy.getColumns()).extracting(Column::getName).containsExactly("current_column");
+        assertThat(savedLegacy.getColumns().getFirst().getComment()).isEqualTo("保留的字段说明");
+        assertThat(saved.getTables()).extracting(Table::getName).doesNotContain("dropped_table");
+        assertThat(context(saved).getDatasourceSchema()).extracting(Table::getName).containsExactly("orders");
+    }
+
+    @Test void savingSelectedTableStillRejectsUnknownFieldsWithoutPersisting() throws Exception {
+        var connector = mock(AiAgentDatasourceConnections.class);
+        var service = new AiAgentDatasourceService(mapper, connector, secrets, imports);
+        Table live = new Table(); live.setName("orders");
+        Column current = new Column(); current.setName("order_no"); live.setColumns(List.of(current));
+        when(connector.inspect(any())).thenReturn(List.of(live));
+        Table edit = new Table(); edit.setName("orders");
+        Column unknown = new Column(); unknown.setName("removed_column"); edit.setColumns(List.of(unknown));
+        Config config = database("SQLSERVER"); config.setSelectedTables(List.of("orders"));
+        config.setMetadata(List.of(edit));
+
+        assertThatThrownBy(() -> service.save(config, "org", "user"))
+                .hasMessageContaining("元数据引用了不存在的字段", "orders.removed_column", "重新获取");
+        verify(mapper, never()).insert(any()); verify(mapper, never()).update(any(), anyLong());
+    }
+
     @Test void discoversForeignKeysWhenJdbcReturnsCatalogForPostgresqlStyleInspection() throws Exception {
         String url = "jdbc:h2:mem:foreign_keys_" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1";
         try (var connection = DriverManager.getConnection(url); var sql = connection.createStatement()) {
@@ -173,6 +225,45 @@ class AiAgentDatasourceTest {
         assertThat(sources.resolved(edit, "org", "user").getPassword()).isEqualTo("old-secret");
         edit.setPassword("new-secret");
         assertThat(sources.resolved(edit, "org", "user").getPassword()).isEqualTo("new-secret");
+    }
+
+    @Test void schemaLookupResolvesOwnedPasswordAndSavedSqlServerOptionsRoundTrip() throws Exception {
+        var connector = mock(AiAgentDatasourceConnections.class);
+        var service = new AiAgentDatasourceService(mapper, connector, secrets, imports);
+        Config old = database("SQLSERVER"); old.setPassword(secrets.encrypt("old-secret"));
+        Stored stored = new Stored(); stored.setId("source"); stored.setType("SQLSERVER");
+        stored.setOrganizationId("org"); stored.setOwnerId("user"); stored.setName("SQL Server");
+        stored.setConfigJson(JSON.toJSONString(old)); stored.setTablesJson("[]"); stored.setSelectedJson("[]");
+        stored.setRevision(1); records.put(stored.getId(), stored);
+        when(connector.schemas(any())).thenAnswer(call -> {
+            Config resolved = call.getArgument(0);
+            assertThat(resolved.getPassword()).isEqualTo("old-secret");
+            assertThat(resolved.getTimeout()).isEqualTo(45); assertThat(resolved.getPoolSize()).isEqualTo(3);
+            return List.of("dbo", "Sales Data");
+        });
+        Config edit = database("SQLSERVER"); edit.setId("source"); edit.setPassword(""); edit.setRevision(1L);
+        edit.setLowVersion(true); edit.setTimeout(45); edit.setPoolSize(3); edit.setExtraJdbc("appName=CRM");
+        assertThat(service.schemas(edit, "org", "user")).containsExactly("dbo", "Sales Data");
+        assertThatThrownBy(() -> service.schemas(edit, "org", "other")).hasMessageContaining("无权");
+        var table = new Table(); table.setName("orders");
+        when(connector.inspect(any())).thenReturn(new ArrayList<>(List.of(table))); edit.setSelectedTables(List.of("orders"));
+        View saved = service.save(edit, "org", "user");
+        assertThat(saved.isLowVersion()).isTrue(); assertThat(saved.getTimeout()).isEqualTo(45);
+        assertThat(saved.getPoolSize()).isEqualTo(3); assertThat(saved.getExtraJdbc()).isEqualTo("appName=CRM");
+        assertThat(saved.isPasswordConfigured()).isTrue(); assertThat(JSON.toJSONString(saved)).doesNotContain("old-secret", "password\":");
+        verify(connector).invalidate("source");
+        service.delete("source", "org", "user"); verify(connector, times(2)).invalidate("source");
+    }
+
+    @Test void legacyConnectionTestUsesSelectInsteadOfJdbc4IsValid() throws Exception {
+        var connector = mock(AiAgentDatasourceConnections.class);
+        var connection = mock(Connection.class); var statement = mock(Statement.class); var rows = mock(ResultSet.class);
+        when(connector.open(any())).thenReturn(connection); when(connection.createStatement()).thenReturn(statement);
+        when(statement.executeQuery("SELECT 1")).thenReturn(rows); when(rows.next()).thenReturn(true);
+        var service = new AiAgentDatasourceService(mapper, connector, secrets, imports);
+        Config config = database("SQLSERVER"); config.setLowVersion(true); config.setTimeout(15);
+        service.test(config, "org", "user");
+        verify(statement).setQueryTimeout(15); verify(connection, never()).isValid(anyInt()); verify(connection).close();
     }
 
     @Test void excelImportsMultipleSheetsAndUsesCachedFormulas() throws Exception {

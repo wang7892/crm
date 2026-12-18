@@ -58,8 +58,21 @@ public class AiAgentDatasourceService {
     public void test(Config request, String org, String user) {
         Config c = resolved(request, org, user);
         try (Connection connection = connections.open(c)) {
-            if (!connection.isValid(10)) throw new SQLException("Invalid connection");
+            if ("SQLSERVER".equals(c.getType())) {
+                try (var statement = connection.createStatement()) {
+                    statement.setQueryTimeout(c.getTimeout());
+                    try (var rows = statement.executeQuery("SELECT 1")) {
+                        if (!rows.next()) throw new SQLException("Invalid connection");
+                    }
+                }
+            } else if (!connection.isValid(10)) throw new SQLException("Invalid connection");
         } catch (SQLException e) { throw connectionFailure(e); }
+    }
+
+    public List<String> schemas(Config request, String org, String user) {
+        Config c = resolved(request, org, user);
+        if ("FILE".equals(c.getType())) throw new IllegalArgumentException("文件数据源不支持获取 Schema");
+        try { return connections.schemas(c); } catch (SQLException e) { throw connectionFailure(e); }
     }
 
     public List<Table> tables(Config request, String org, String user) {
@@ -80,7 +93,9 @@ public class AiAgentDatasourceService {
         if (chosen.isEmpty() || chosen.size() > 60 || !available.containsAll(chosen)) {
             throw new IllegalArgumentException("请选择 1 至 60 张当前数据源的数据表");
         }
-        applyMetadata(tables, c.getMetadata());
+        // Preserve matching descriptions even for unselected tables, but only selected
+        // tables must still contain every field from the browser's earlier inspection.
+        applyMetadata(tables, c.getMetadata(), new HashSet<>(chosen));
         validateRelations(tables, chosen, c.getRelations());
         Stored stored = previous == null ? new Stored() : previous;
         long version = previous == null ? 0 : previous.getRevision();
@@ -94,6 +109,7 @@ public class AiAgentDatasourceService {
         stored.setSelectedJson(JSON.toJSONString(chosen)); stored.setRevision(version + 1); stored.setUpdateTime(System.currentTimeMillis());
         int changed = previous == null ? mapper.insert(stored) : mapper.update(stored, version);
         if (changed != 1) throw new IllegalArgumentException("数据源已被修改，请刷新后重试");
+        connections.invalidate(stored.getId());
         return view(stored);
     }
 
@@ -116,6 +132,7 @@ public class AiAgentDatasourceService {
     public void delete(String id, String org, String user) {
         Stored source = owned(id, org, user);
         if (mapper.delete(id, org, user) != 1) throw new IllegalArgumentException("数据源已被删除，请刷新后重试");
+        connections.invalidate(id);
         if ("FILE".equals(source.getType())) imports.deleteFile(id);
     }
 
@@ -143,6 +160,8 @@ public class AiAgentDatasourceService {
         View v = new View(); v.setId(source.getId()); v.setName(source.getName()); v.setType(source.getType());
         v.setHost(c.getHost()); v.setPort(c.getPort()); v.setDatabase(c.getDatabase()); v.setSchema(c.getSchema());
         v.setUsername("FILE".equals(c.getType()) ? null : c.getUsername()); v.setSsl(c.isSsl());
+        v.setLowVersion(c.isLowVersion()); v.setExtraJdbc(c.getExtraJdbc());
+        v.setTimeout(c.getTimeout()); v.setPoolSize(c.getPoolSize());
         v.setPasswordConfigured(c.getPassword() != null && !c.getPassword().isBlank());
         v.setRevision(source.getRevision()); v.setUpdateTime(source.getUpdateTime());
         v.setTables(allTables(source)); v.setTableCount(v.getTables().size());
@@ -152,16 +171,32 @@ public class AiAgentDatasourceService {
     }
 
     static void applyMetadata(List<Table> tables, List<Table> metadata) {
+        applyMetadata(tables, metadata, null);
+    }
+
+    private static void applyMetadata(List<Table> tables, List<Table> metadata, Set<String> selected) {
         if (metadata == null) return;
-        if (metadata.size() > 500) throw new IllegalArgumentException("表元数据过多");
+        if (metadata.size() > AiAgentDatasourceConnections.MAX_SQLSERVER_TABLES) throw new IllegalArgumentException("表元数据过多");
         for (Table edit : metadata) {
+            if (edit == null || edit.getName() == null) throw new IllegalArgumentException("表元数据无效");
+            boolean strict = selected == null || selected.contains(edit.getName());
             Table table = tables.stream().filter(t -> t.getName().equals(edit.getName())).findFirst()
-                    .orElseThrow(() -> new IllegalArgumentException("元数据引用了不存在的表"));
+                    .orElse(null);
+            if (table == null) {
+                if (strict) throw new IllegalArgumentException("元数据引用了不存在的表：" + edit.getName());
+                continue;
+            }
             table.setComment(description(edit.getComment()));
             if (edit.getColumns() == null || edit.getColumns().size() > 256) throw new IllegalArgumentException("字段元数据无效");
             for (Column field : edit.getColumns()) {
+                if (field == null || field.getName() == null) throw new IllegalArgumentException("字段元数据无效");
                 Column column = table.getColumns().stream().filter(c -> c.getName().equals(field.getName())).findFirst()
-                        .orElseThrow(() -> new IllegalArgumentException("元数据引用了不存在的字段"));
+                        .orElse(null);
+                if (column == null) {
+                    if (strict) throw new IllegalArgumentException("元数据引用了不存在的字段："
+                            + edit.getName() + "." + field.getName() + "，请重新获取数据表后重试");
+                    continue;
+                }
                 column.setComment(description(field.getComment()));
             }
         }

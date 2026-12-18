@@ -43,7 +43,7 @@ public class AiAgentSqlBotPrompts {
         values.put("engine", engine); values.put("schema", schema);
         values.put("sample_data", Objects.toString(context.getSampleData(), ""));
         return format(text(sql, "system"), values) + format(text(sql, "generate_rules"), values)
-                + format(text(sql, "generate_basic_info"), values) + knowledge
+                + format(text(sql, "generate_basic_info"), values) + knowledge + context.getSkillPrompt()
                 + "\n宿主执行约束：仅访问提供的表和列，单条 SELECT；禁止写入、锁、系统表、变量和连接信息。"
                 + "所有顶层输出使用唯一英文 alias。ORDER BY 引用输出 alias 或列序号。"
                 + "内置 CRM 与 EXTERNAL_CONTRACT 使用独立连接，不能在一条 SQL 中跨连接查询。"

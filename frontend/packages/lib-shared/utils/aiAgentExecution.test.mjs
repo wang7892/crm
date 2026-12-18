@@ -52,6 +52,44 @@ test('zero and missing usage are distinct and old untimed steps remain unknown',
   assert.equal(legacy.steps[0].status, null);
 });
 
+test('skill workflows show planning, ordered tools, references and a report without counting calls twice', () => {
+  const steps = [
+    'skill_select',
+    'skill',
+    'skill_plan',
+    'skill_reference',
+    'skill_tool',
+    'sql_query',
+    'skill_tool',
+    'analysis',
+    'predict',
+    'skill_report',
+  ];
+  const execution = getAiAgentExecution({
+    processSteps: steps.map((name, i) => ({ name, summary: String(i), status: 'SUCCESS', durationMs: i })),
+    modelCalls: [call('skill_select', 40), call('skill_plan', 60), call('analysis', 20), call('predict', 30)],
+  });
+  assert.deepEqual(
+    execution.steps.map((step) => step.name),
+    steps
+  );
+  assert.equal(execution.totalTokens, 150);
+  assert.equal(execution.steps[2].totalTokens, 60);
+  assert.equal(execution.steps[4].summary, '4');
+  assert.equal(execution.steps[6].durationMs, 6);
+  const failed = getAiAgentExecution({
+    queryError: '第二个工具调用失败',
+    processSteps: [
+      { name: 'skill_tool', summary: '查询成功', status: 'SUCCESS' },
+      { name: 'skill_tool', summary: '调用失败' },
+    ],
+  });
+  assert.deepEqual(
+    failed.steps.map((step) => step.status),
+    ['SUCCESS', 'FAILED']
+  );
+});
+
 test('fallback calls retain individual failures while completed stage reports success', () => {
   const execution = getAiAgentExecution({
     modelCalls: [call('sql_generation', undefined, 'FAILED'), call('sql_generation', 5)],

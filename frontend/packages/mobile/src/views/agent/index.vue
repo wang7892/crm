@@ -421,6 +421,7 @@
     content: string;
     resultTable?: AiAgentChatResult['resultTable'];
     predictionTable?: AiAgentChatResult['predictionTable'];
+    skillTemplate?: string;
     recommendedQuestions?: string[];
     queryQuestion?: string;
     queryError?: string;
@@ -830,6 +831,7 @@
       charts: response.charts,
       resultTable: response.resultTable,
       predictionTable: response.predictionTable,
+      skillTemplate: response.skillTemplate,
       recommendedQuestions: response.recommendedQuestions,
       queryQuestion: response.queryQuestion,
       queryError: response.queryError,
@@ -921,6 +923,7 @@
       charts: storedResponse?.charts,
       resultTable: storedResponse?.resultTable,
       predictionTable: storedResponse?.predictionTable,
+      skillTemplate: storedResponse?.skillTemplate,
       recommendedQuestions: storedResponse?.recommendedQuestions,
       queryQuestion: storedResponse?.queryQuestion,
       queryError: storedResponse?.queryError,

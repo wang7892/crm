@@ -14,6 +14,8 @@ public class AiAgentChatResponse {
     private String messageId;
     private String answer;
     private String reasoningContent;
+    private String skillTemplate;
+    private String skillTemplateHash;
     private AiAgentResultTable resultTable;
     private AiAgentResultTable predictionTable;
     private java.util.Map<String, Object> chartConfig = new java.util.LinkedHashMap<>();

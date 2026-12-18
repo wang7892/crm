@@ -36,7 +36,15 @@
         <button type="button" :disabled="busy" @click="$emit('action', 'ANALYSIS')">分析</button>
         <button type="button" :disabled="busy" @click="$emit('action', 'PREDICT')">预测</button>
       </template>
-      <button v-if="tables.length" type="button" :disabled="busy" @click="$emit('export')">导出 Excel</button>
+      <button
+        v-if="tables.length"
+        type="button"
+        :disabled="busy"
+        :title="result.skillTemplate"
+        @click="$emit('export')"
+      >
+        {{ result.skillTemplate ? '按模板导出 Excel' : '导出 Excel' }}
+      </button>
     </div>
     <p v-for="warning in result.warnings" :key="warning" class="page-info">{{ warning }}</p>
     <div v-if="result.recommendedQuestions?.length" class="suggestions">
@@ -63,6 +71,7 @@
       AiAgentChatResult,
       | 'resultTable'
       | 'predictionTable'
+      | 'skillTemplate'
       | 'recommendedQuestions'
       | 'queryQuestion'
       | 'queryError'

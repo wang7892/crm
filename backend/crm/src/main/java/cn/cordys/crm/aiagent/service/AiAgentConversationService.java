@@ -51,7 +51,7 @@ public class AiAgentConversationService {
                     content.put("chart-type", Objects.toString(response.getChartConfig().get("type"), "table"));
                     content.put("brief", StringUtils.defaultString(response.getAnswer()));
                 } else content.put("message", Objects.toString(response.getQueryError(), response.getAnswer()));
-                messages.add(new AiAgentConversationMessage("user", response.getQueryQuestion()));
+                messages.add(new AiAgentConversationMessage("user", AiAgentSkill.question(response.getQueryQuestion())));
                 messages.add(new AiAgentConversationMessage("assistant", JSON.toJSONString(content)));
                 lastError = response.getQueryError();
             } catch (RuntimeException ignored) { /* Skip records without usable server-owned SQL evidence. */ }

@@ -1,5 +1,5 @@
 <template>
-  <div class="crm-chat-shell" :class="{ 'crm-chat-shell--config': activeFeature === 'config' }">
+  <div class="crm-chat-shell" :class="{ 'crm-chat-shell--config': activeFeature !== null }">
     <button
       v-if="mobileMenuOpen"
       type="button"
@@ -9,58 +9,51 @@
     />
     <aside class="chat-sidebar" :class="{ 'chat-sidebar--mobile-open': mobileMenuOpen }">
       <section class="sidebar-top">
-        <div class="sidebar-actions">
-          <button type="button" class="sidebar-action" @click="createNewChat">
-            <CrmIcon type="iconicon_edit" :size="17" />
-            <span>新聊天</span>
-          </button>
-          <div v-if="chatSearchOpen" class="sidebar-search">
-            <n-icon :size="18" class="sidebar-search__icon"><Search /></n-icon>
-            <input
-              ref="chatSearchInputRef"
-              v-model="chatSearchQuery"
-              class="sidebar-search__input"
-              type="search"
-              placeholder="搜索聊天标题或问题"
-              aria-label="搜索聊天标题或问题"
-              @keydown.esc="closeChatSearch"
-            />
-            <button
-              type="button"
-              class="sidebar-search__close"
-              title="关闭搜索"
-              aria-label="关闭搜索"
-              @click="closeChatSearch"
-            >
-              <n-icon :size="17"><CloseOutline /></n-icon>
-            </button>
-          </div>
-          <button v-else type="button" class="sidebar-action" @click="openChatSearch">
-            <n-icon :size="18"><Search /></n-icon>
-            <span>搜索聊天</span>
-          </button>
-        </div>
-
-        <div class="feature-list">
-          <button
-            v-for="feature in features"
-            :key="feature.key"
-            type="button"
-            class="feature-item"
-            :class="{ 'feature-item--active': activeFeature === feature.key }"
-            @click="selectFeature(feature.key)"
+        <button type="button" class="sidebar-action" @click="createNewChat">
+          <CrmIcon type="iconicon_edit" :size="17" />
+          <span>新聊天</span>
+        </button>
+        <button
+          type="button"
+          class="sidebar-action"
+          :aria-pressed="activeFeature === 'skills'"
+          @click="selectFeature('skills')"
+        >
+          <svg
+            data-icon="expert"
+            aria-hidden="true"
+            width="17"
+            height="17"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.8"
+            stroke-linecap="round"
+            stroke-linejoin="round"
           >
-            <CrmIcon :type="feature.icon" :size="17" />
-            <span>{{ feature.label }}</span>
-          </button>
-        </div>
+            <circle cx="10" cy="7" r="4" />
+            <path d="M2.5 21v-1a6 6 0 0 1 6-6h3" />
+            <circle cx="17.5" cy="17" r="4.5" />
+            <path d="m15.5 17 1.4 1.4 2.6-2.8" />
+          </svg>
+          <span>技能</span>
+        </button>
+        <button
+          type="button"
+          class="sidebar-action"
+          :aria-pressed="activeFeature === 'config'"
+          @click="selectFeature('config')"
+        >
+          <CrmIcon type="iconicon_set_up" :size="17" />
+          <span>配置</span>
+        </button>
       </section>
 
       <section class="history-panel">
         <div class="history-title">聊天记录</div>
         <n-scrollbar class="history-scroll">
           <div
-            v-for="session in filteredSessions"
+            v-for="session in sessions"
             :key="session.id"
             class="history-row"
             :class="{ 'history-row--active': activeSessionId === session.id }"
@@ -82,9 +75,6 @@
               </template>
             </n-button>
           </div>
-          <div v-if="chatSearchQuery.trim() && filteredSessions.length === 0" class="history-empty">
-            {{ chatSearchLoading ? '正在搜索...' : '未找到相关聊天' }}
-          </div>
         </n-scrollbar>
         <button class="history-more" type="button">展开显示</button>
       </section>
@@ -105,6 +95,13 @@
       :error="datasourceError"
       @refresh="loadDatasources"
       @query="selectDatasource"
+      @close="activeFeature = null"
+    />
+    <SkillManager
+      v-else-if="activeFeature === 'skills'"
+      :sources="datasources"
+      :datasource-id="selectedDatasourceId"
+      @use="useSkill"
       @close="activeFeature = null"
     />
     <section v-else class="chat-main">
@@ -286,6 +283,7 @@
               </div>
               <div class="message-content">
                 <div class="message-name">{{ activeLlmProviderLabel }}</div>
+                <div v-if="skillProgress" class="skill-progress">{{ skillProgress }}</div>
                 <AiAgentThinking :content="Object.values(streamReasoning).join('\n\n')" loading />
                 <div v-if="streamText" class="message-text message-stream-text">{{ streamText }}</div>
               </div>
@@ -349,6 +347,7 @@
             </template>
           </n-button>
           <n-input
+            ref="composerRef"
             v-model:value="questionInput"
             class="composer-input"
             type="textarea"
@@ -430,7 +429,6 @@
     DocumentOutline,
     ImageOutline,
     MenuOutline,
-    Search,
     Stop,
     TrashOutline,
   } from '@vicons/ionicons5';
@@ -455,6 +453,7 @@
 
   import CrmIcon from '@/components/pure/crm-icon-font/index.vue';
   import DatasourceManager from './components/datasourceManager.vue';
+  import SkillManager from './components/skillManager.vue';
 
   import {
     cancelAiAgentChat,
@@ -471,7 +470,7 @@
   import { ContractRouteEnum, CustomerRouteEnum } from '@/enums/routeEnum';
 
   type MessageRole = 'assistant' | 'user';
-  type FeatureKey = 'config';
+  type FeatureKey = 'config' | 'skills';
   type CurrentUserRole = string | { name?: string };
 
   interface EvidenceItem {
@@ -489,6 +488,7 @@
     content: string;
     resultTable?: AiAgentChatResult['resultTable'];
     predictionTable?: AiAgentChatResult['predictionTable'];
+    skillTemplate?: string;
     recommendedQuestions?: string[];
     queryQuestion?: string;
     queryError?: string;
@@ -524,19 +524,11 @@
   interface ChatSession {
     id: string;
     title: string;
-    question: string;
     owner: string;
     time: string;
     agentName: string;
     messages: MessageItem[];
     messagesLoaded: boolean;
-  }
-
-  interface FeatureItem {
-    key: FeatureKey;
-    label: string;
-    icon: string;
-    question: string;
   }
 
   const router = useRouter();
@@ -548,15 +540,13 @@
   const activeFeature = ref<FeatureKey | null>(null);
   const mobileMenuOpen = ref(false);
   const activeSessionId = ref('default');
-  const chatSearchOpen = ref(false);
-  const chatSearchQuery = ref('');
-  const chatSearchLoading = ref(false);
-  const chatSearchInputRef = ref<HTMLInputElement | null>(null);
   const attachmentInputRef = ref<HTMLInputElement | null>(null);
   const selectedAttachmentFiles = ref<File[]>([]);
   const questionInput = ref('');
+  const composerRef = ref<InstanceType<typeof NInput> | null>(null);
   const loading = ref(false);
   const streamText = ref('');
+  const skillProgress = ref('');
   const streamReasoning = ref<Record<string, string>>({});
   const selectedLlmProvider = ref('primary');
   const datasources = ref<AiAgentDatasourceItem[]>([]);
@@ -667,15 +657,6 @@
       .map((source) => buildEvidenceItem(source, findCitationForEvidence(source, citations)));
   }
 
-  const features: FeatureItem[] = [
-    {
-      key: 'config',
-      label: '配置',
-      icon: 'iconicon_set_up',
-      question: '我没有权限查看的销售、客户或订单能不能查？',
-    },
-  ];
-
   const quickPrompts = [
     '张三这个月和客户沟通的情况怎么样？',
     '张三负责的客户这个月有没有新的订单？',
@@ -687,7 +668,6 @@
     {
       id: 'default',
       title: '修改CRM智能体方案',
-      question: '今天哪些客户最值得关注？',
       owner: '老板视角',
       time: '2天',
       agentName: '客户经营智能体',
@@ -720,7 +700,6 @@
     {
       id: 'risk',
       title: '配置CRM外网访问',
-      question: '本月哪些客户可能回款延期？',
       owner: '销售总监',
       time: '3天',
       agentName: '客户经营智能体',
@@ -730,7 +709,6 @@
     {
       id: 'competitor',
       title: '查看邮箱与企微ID匹配逻辑',
-      question: '最近有没有客户提到竞品？',
       owner: '运营负责人',
       time: '3天',
       agentName: '客户经营智能体',
@@ -740,7 +718,6 @@
     {
       id: 'wecom',
       title: '改为每分钟自动同步消息',
-      question: '高价值客户里谁最近互动变少？',
       owner: '老板视角',
       time: '3天',
       agentName: '客户经营智能体',
@@ -750,7 +727,6 @@
     {
       id: 'scrollbar',
       title: '优化企微跟进记录滚动条',
-      question: '优化企微跟进记录滚动条',
       owner: '产品设计',
       time: '3天',
       agentName: '客户经营智能体',
@@ -762,23 +738,6 @@
   const currentSession = computed(
     () => sessions.value.find((item) => item.id === activeSessionId.value) || sessions.value[0]
   );
-  const filteredSessions = computed(() => {
-    const keyword = chatSearchQuery.value.trim().toLocaleLowerCase();
-    if (!keyword) {
-      return sessions.value;
-    }
-    return sessions.value.filter((session) => {
-      if (session.title.toLocaleLowerCase().includes(keyword)) {
-        return true;
-      }
-      if (session.question.toLocaleLowerCase().includes(keyword)) {
-        return true;
-      }
-      return session.messages.some(
-        (message) => message.role === 'user' && message.content.toLocaleLowerCase().includes(keyword)
-      );
-    });
-  });
 
   function buildFallbackAnswer(): MessageItem {
     return {
@@ -848,6 +807,7 @@
       charts: response.charts,
       resultTable: response.resultTable,
       predictionTable: response.predictionTable,
+      skillTemplate: response.skillTemplate,
       recommendedQuestions: response.recommendedQuestions,
       queryQuestion: response.queryQuestion,
       queryError: response.queryError,
@@ -945,7 +905,6 @@
     return {
       id: item.id,
       title: item.title || '新聊天',
-      question: item.title || '',
       owner: '当前用户',
       time: formatTime(item.updateTime),
       agentName: item.agentName || '客户经营智能体',
@@ -969,6 +928,7 @@
       charts: storedResponse?.charts,
       resultTable: storedResponse?.resultTable,
       predictionTable: storedResponse?.predictionTable,
+      skillTemplate: storedResponse?.skillTemplate,
       recommendedQuestions: storedResponse?.recommendedQuestions,
       queryQuestion: storedResponse?.queryQuestion,
       queryError: storedResponse?.queryError,
@@ -1161,7 +1121,6 @@
       }
       const remoteMessages = await getAiAgentMessages(sessionId);
       session.messages = (remoteMessages || []).map(toMessage);
-      session.question = session.messages.find((message) => message.role === 'user')?.content || session.question;
       session.messagesLoaded = true;
       if (sessionId === activeSessionId.value) {
         selectedDatasourceId.value =
@@ -1170,33 +1129,6 @@
     } catch {
       // History loading is best-effort; asking new questions still works if chat API is available.
     }
-  }
-
-  async function loadSearchableMessages() {
-    if (chatSearchLoading.value) {
-      return;
-    }
-    const unloadedSessions = sessions.value.filter((session) => !session.messagesLoaded);
-    if (!unloadedSessions.length) {
-      return;
-    }
-    chatSearchLoading.value = true;
-    try {
-      await Promise.all(unloadedSessions.map((session) => loadMessages(session.id)));
-    } finally {
-      chatSearchLoading.value = false;
-    }
-  }
-
-  function openChatSearch() {
-    chatSearchOpen.value = true;
-    nextTick(() => chatSearchInputRef.value?.focus());
-    loadSearchableMessages();
-  }
-
-  function closeChatSearch() {
-    chatSearchOpen.value = false;
-    chatSearchQuery.value = '';
   }
 
   async function loadSessions() {
@@ -1208,9 +1140,6 @@
       sessions.value = remoteSessions.map(toSession);
       activeSessionId.value = sessions.value[0].id;
       await loadMessages(activeSessionId.value);
-      if (chatSearchOpen.value) {
-        await loadSearchableMessages();
-      }
     } catch {
       // Keep local starter content when the backend is not ready yet.
     }
@@ -1292,10 +1221,13 @@
     }
     const session = currentSession.value;
     const attachmentFiles = continueFromMessageId || operation ? [] : [...selectedAttachmentFiles.value];
+    if (attachmentFiles.length && /^[$/][a-z][a-z0-9-]*(?:\s|$)/i.test(text)) {
+      messageApi.warning('技能用于数据源问数，请移除附件后再使用。');
+      return;
+    }
     const attachmentMode = selectedAttachmentMode.value;
     if (session.messages.length === 0) {
       session.title = text.length > 14 ? `${text.slice(0, 14)}...` : text;
-      session.question = text;
       session.time = '刚刚';
     }
     session.messages.push({
@@ -1312,6 +1244,7 @@
     if (!continueFromMessageId) questionInput.value = '';
     loading.value = true;
     streamText.value = '';
+    skillProgress.value = '';
     streamReasoning.value = {};
     const requestController = new AbortController();
     const requestId = createChatRequestId();
@@ -1342,6 +1275,9 @@
             request,
             (event) => {
               streamReasoning.value = updateAiAgentReasoning(streamReasoning.value, event);
+              if (event.event === 'stage') {
+                skillProgress.value = event.data.name?.startsWith('skill') ? event.data.summary || '' : '';
+              }
               if (event.event === 'reset') streamText.value = '';
               if (event.event === 'delta') streamText.value += event.data.text || '';
             },
@@ -1419,7 +1355,6 @@
     sessions.value.unshift({
       id,
       title: '新聊天',
-      question: '开始新的客户经营分析',
       owner: '当前用户',
       time: '刚刚',
       agentName: '客户经营智能体',
@@ -1496,6 +1431,17 @@
     }
   }
 
+  function useSkill(names: string[]) {
+    if (selectedAttachmentFiles.value.length) {
+      messageApi.warning('技能用于数据源问数，请先移除聊天中的附件。');
+      return;
+    }
+    const question = questionInput.value.trimStart().replace(/^(?:[$/][a-z][a-z0-9-]{0,63}(?:\s+|$))+/i, '');
+    questionInput.value = `${names.map((name) => `$${name}`).join(' ')} ${question}`;
+    activeFeature.value = null;
+    nextTick(() => composerRef.value?.focus());
+  }
+
   function selectFeature(key: FeatureKey) {
     if (loading.value) return;
     mobileMenuOpen.value = false;
@@ -1533,18 +1479,11 @@
     display: flex;
     flex: 0 0 auto;
     flex-direction: column;
-    gap: 12px;
+    gap: 4px;
     padding: 12px;
     border-bottom: 1px solid var(--text-n8);
   }
-  .sidebar-actions,
-  .feature-list {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
   .sidebar-action,
-  .feature-item,
   .history-item,
   .metric-card,
   .empty-prompt,
@@ -1553,8 +1492,7 @@
     background: transparent;
     cursor: pointer;
   }
-  .sidebar-action,
-  .feature-item {
+  .sidebar-action {
     display: flex;
     align-items: center;
     padding: 0 10px;
@@ -1564,57 +1502,8 @@
     color: var(--text-n1);
     gap: 10px;
   }
-  .sidebar-search {
-    display: grid;
-    align-items: center;
-    padding: 0 8px 0 10px;
-    height: 36px;
-    border: 1px solid var(--primary-5);
-    border-radius: 8px;
-    background: var(--text-n10);
-    grid-template-columns: 18px minmax(0, 1fr) 28px;
-    gap: 8px;
-  }
-  .sidebar-search__icon {
-    color: var(--text-n3);
-  }
-  .sidebar-search__input {
-    padding: 0;
-    width: 100%;
-    min-width: 0;
-    height: 34px;
-    font-size: 14px;
-    border: 0;
-    color: var(--text-n1);
-    background: transparent;
-    outline: 0;
-  }
-  .sidebar-search__input::placeholder {
-    color: var(--text-n4);
-  }
-  .sidebar-search__input::-webkit-search-cancel-button {
-    display: none;
-  }
-  .sidebar-search__close {
-    display: flex;
-    justify-content: center;
-    align-items: center;
-    padding: 0;
-    width: 28px;
-    height: 28px;
-    border: 0;
-    border-radius: 6px;
-    color: var(--text-n3);
-    background: transparent;
-    cursor: pointer;
-  }
-  .sidebar-search__close:hover {
-    color: var(--text-n1);
-    background: var(--text-n9);
-  }
   .sidebar-action:hover,
-  .feature-item:hover,
-  .feature-item--active {
+  .sidebar-action[aria-pressed='true'] {
     background: var(--text-n9);
   }
   .history-panel {
@@ -1693,13 +1582,6 @@
   }
   .history-more:hover {
     color: var(--primary-8);
-  }
-  .history-empty {
-    padding: 28px 10px;
-    font-size: 13px;
-    text-align: center;
-    color: var(--text-n3);
-    line-height: 20px;
   }
   .sidebar-user {
     display: flex;
@@ -2172,6 +2054,11 @@
     background: var(--text-n10);
     box-shadow: 0 8px 24px rgb(0 0 0 / 8%);
     gap: 8px;
+  }
+  .skill-progress {
+    font-size: 13px;
+    color: var(--text-n3);
+    overflow-wrap: anywhere;
   }
   .composer-input {
     flex: 1;

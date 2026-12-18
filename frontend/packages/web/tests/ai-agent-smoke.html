@@ -63,7 +63,12 @@
       });
       app.use(store).use(router);
       const user = useUserStore(store);
-      user.$patch({ userInfo: { id: 'admin', name: 'Test Admin' } });
+      const readOnly = new URLSearchParams(location.search).get('role') === 'reader';
+      user.$patch({
+        userInfo: readOnly
+          ? { id: 'reader', name: 'Reader', permissionIds: ['AGENT:READ'] }
+          : { id: 'admin', name: 'Test Admin' },
+      });
       app.mount('#app');
       window.__agentChart = (index = 0, showLast = false) => {
         const instance = getInstanceByDom(document.querySelectorAll('.chart-canvas')[index]);

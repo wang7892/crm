@@ -37,7 +37,7 @@ public class AiAgentSqlBotResultService {
         } catch (AiAgentRequestCancelledException e) { throw e; }
           catch (RuntimeException e) { AiAgentProgress.failCurrent(); response.getWarnings().add("图表配置生成失败，查询数据仍可查看。"); }
         // SQLBot finishes the answer before its separate recommendation request.
-        AiAgentLlmUsage.finishAnswer();
+        if (!context.isSkillPostProcessing()) AiAgentLlmUsage.finishAnswer();
         try {
             AiAgentProgress.stage("guess", "生成推荐追问");
             values.put("articles_number", 4);
@@ -63,7 +63,7 @@ public class AiAgentSqlBotResultService {
         response.setIntent(predict ? "CRM_DATA_PREDICTION" : "CRM_DATA_ANALYSIS");
         Map<String, Object> values = values(previous, context);
         // A referenced result is the sole dataset: do not generate or execute supplementary queries.
-        var matches = knowledge.retrieve(previous.getQueryQuestion(), context.getDatasourceId(), context.getOrganizationId(), context.getUserId());
+        var matches = knowledge.retrieve(AiAgentSkill.question(previous.getQueryQuestion()), context.getDatasourceId(), context.getOrganizationId(), context.getUserId());
         values.put("terminologies", knowledge.prompt(matches, true));
         String answer = predict ? llm.chatTextQuiet(prompts.task(task, "system", values), prompts.task(task, "user", values), context.getLlmProvider(), List.of())
                 : llm.chatText(prompts.task(task, "system", values), prompts.task(task, "user", values), context.getLlmProvider());
@@ -114,8 +114,8 @@ public class AiAgentSqlBotResultService {
     private Map<String, Object> values(AiAgentChatResponse response, AiAgentContext context) {
         var values = new HashMap<String, Object>();
         values.put("lang", "中文"); values.put("sqlbot_name", "问数助手");
-        values.put("custom_prompt", ""); values.put("terminologies", "");
-        values.put("question", Objects.toString(context.getQueryQuestion(), ""));
+        values.put("custom_prompt", context.getSkillPrompt()); values.put("terminologies", "");
+        values.put("question", AiAgentSkill.question(context.getQueryQuestion()));
         values.put("sql", String.join("\n", response.getSqlQueries()));
         values.put("schema", parser.schema(context));
         values.put("chart_type", Objects.toString(context.getRequestedChartType(), ""));

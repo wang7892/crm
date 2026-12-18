@@ -9,6 +9,8 @@ import lombok.Data;
 public class AiAgentQueryContinuation {
     private AiAgentQueryPlan plan;
     private String generatedSql;
+    private String skillTemplate;
+    private String skillTemplateHash;
     private AiAgentExternalOrderQuery externalQuery;
     private int pageSize;
     private AiAgentTimeWindow timeWindow;

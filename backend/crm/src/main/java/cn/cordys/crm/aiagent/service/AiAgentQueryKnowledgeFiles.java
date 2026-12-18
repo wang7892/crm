@@ -21,6 +21,7 @@ public class AiAgentQueryKnowledgeFiles {
     }
 
     public byte[] export(String kind, List<String> ids, boolean template, String org, String user) {
+        if ("SKILL".equals(kind)) throw new IllegalArgumentException("请在技能页面下载 SKILL.md");
         List<Item> values = knowledge.list(kind, org, user);
         if (ids != null && !ids.isEmpty()) {
             if (ids.size() > 500 || !values.stream().map(Item::getId).toList().containsAll(ids))
@@ -46,6 +47,7 @@ public class AiAgentQueryKnowledgeFiles {
 
     @Transactional
     public int importFile(String kind, MultipartFile file, String org, String user) {
+        if ("SKILL".equals(kind)) throw new IllegalArgumentException("请在技能页面导入 SKILL.md");
         knowledge.list(kind, org, user);
         if (file == null || file.isEmpty() || file.getSize() > 5L * 1024 * 1024) throw new IllegalArgumentException("请选择不超过 5MB 的 Excel/CSV 文件");
         String name = Objects.requireNonNullElse(file.getOriginalFilename(), "").toLowerCase(Locale.ROOT);

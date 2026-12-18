@@ -4,6 +4,12 @@ export const aiAgentStageTitles: Record<string, string> = {
   request: '准备问答',
   attachment: '解析附件并回答',
   question_context: '查询问题',
+  skill_select: '选择问数技能',
+  skill: '问数技能',
+  skill_plan: '规划任务',
+  skill_reference: '读取参考资料',
+  skill_tool: '调用工具',
+  skill_report: '选择报表模板',
   extract_keywords: '提取关键词',
   knowledge: '检索问数知识',
   terminology: '业务术语',
@@ -48,6 +54,12 @@ function sumTokens(calls: AiAgentModelCall[]) {
 }
 
 const executionStages = [
+  { name: 'skill_select', title: aiAgentStageTitles.skill_select, sources: ['skill_select'] },
+  { name: 'skill', title: '应用问数技能', sources: ['skill'] },
+  { name: 'skill_plan', title: aiAgentStageTitles.skill_plan, sources: ['skill_plan'] },
+  { name: 'skill_reference', title: aiAgentStageTitles.skill_reference, sources: ['skill_reference'] },
+  { name: 'skill_tool', title: aiAgentStageTitles.skill_tool, sources: ['skill_tool'] },
+  { name: 'skill_report', title: aiAgentStageTitles.skill_report, sources: ['skill_report'] },
   { name: 'extract_keywords', title: '提取关键词', sources: ['extract_keywords'] },
   {
     name: 'terminology',
@@ -90,6 +102,24 @@ const executionStages = [
   { name: 'llm', title: '模型调用', sources: ['llm'] },
 ];
 
+function executionGroups(sourceSteps: AiAgentProcessStep[], calls: AiAgentModelCall[]) {
+  const groups = executionStages.flatMap((stage) => {
+    const members = sourceSteps.filter((step) => stage.sources.includes(step.name));
+    const modelCalls = calls.filter((call) => stage.sources.includes(call.stage || 'llm'));
+    // Keep separate tool invocations visible, including their own outcome and elapsed time.
+    if (!modelCalls.length && ['skill_tool', 'skill_reference'].includes(stage.name)) {
+      return members.map((step) => ({ stage, members: [step], modelCalls }));
+    }
+    return [{ stage, members, modelCalls }];
+  });
+  if (sourceSteps.some((step) => step.name.startsWith('skill_'))) {
+    // Skill plans can interleave tools with query, analysis and prediction. Legacy queries keep their fixed groups.
+    const order = (steps: AiAgentProcessStep[]) => (steps.length ? sourceSteps.indexOf(steps[0]) : sourceSteps.length);
+    groups.sort((a, b) => order(a.members) - order(b.members));
+  }
+  return groups;
+}
+
 export function getAiAgentExecution(result: AiAgentExecutionResult) {
   // SQLBot's answer log excludes recommended questions, which are a separate task.
   const calls = (result.modelCalls || []).filter((call) => call.stage !== 'guess');
@@ -101,16 +131,13 @@ export function getAiAgentExecution(result: AiAgentExecutionResult) {
     .filter((step) => step.name === 'table_selection_result')
     .flatMap((step) => step.details || [])
     .filter((detail) => detail.type === 'text' && detail.title === '提取关键词');
-  const lastStage = sourceSteps.at(-1)?.name;
-  const steps = executionStages.flatMap((stage) => {
-    const members = sourceSteps.filter((step) => stage.sources.includes(step.name));
-    const modelCalls = calls.filter((call) => stage.sources.includes(call.stage || 'llm'));
+  const steps = executionGroups(sourceSteps, calls).flatMap(({ stage, members, modelCalls }) => {
     if (!members.length && !modelCalls.length && !(stage.name === 'extract_keywords' && legacyKeywords.length))
       return [];
     let status: AiAgentProcessStep['status'] = null;
     const failed =
       members.some((step) => step.status === 'FAILED') ||
-      (result.queryError && lastStage && stage.sources.includes(lastStage));
+      (result.queryError && members.length && members.at(-1) === sourceSteps.at(-1));
     if (failed) status = 'FAILED';
     else if (members.length && members.every((step) => step.status === 'SUCCESS')) status = 'SUCCESS';
     else if (modelCalls.length) status = modelCalls.some((call) => call.status === 'SUCCESS') ? 'SUCCESS' : 'FAILED';

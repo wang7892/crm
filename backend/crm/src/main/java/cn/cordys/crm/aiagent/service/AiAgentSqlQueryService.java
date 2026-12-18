@@ -27,12 +27,14 @@ public class AiAgentSqlQueryService {
     }
 
     public boolean isTextToSqlEnabled() {
-        return properties.isTextToSqlEnabled();
+        return properties.isEnabled() && properties.isTextToSqlEnabled();
     }
 
     public AiAgentChatResponse answer(String generatedSql, AiAgentContext context) {
-        return answer(generatedSql, context, AiAgentResultWindow.requestedSize(context == null ? null : context.getQueryQuestion(),
-                context == null || context.isLimitRows()), 0L);
+        int size = AiAgentResultWindow.requestedSize(context == null ? null : context.getQueryQuestion(),
+                context == null || context.isLimitRows());
+        if (context != null && context.isSkillLookup()) size = size <= 0 ? 20 : Math.min(size, 20);
+        return answer(generatedSql, context, size, 0L);
     }
 
     public AiAgentChatResponse answer(String generatedSql, AiAgentContext context, int pageSize, long offset) {
@@ -81,7 +83,7 @@ public class AiAgentSqlQueryService {
             continuation.setNextOffset(offset + result.getRows().size());
             context.setContinuation(continuation);
         }
-        if (sqlBotResults != null) sqlBotResults.decorate(response, context);
+        if (sqlBotResults != null && !context.isSkillLookup()) sqlBotResults.decorate(response, context);
         return response;
     }
 }

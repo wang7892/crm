@@ -32,6 +32,10 @@ public class AiAgentContext {
     private String dataScope;
     private String llmProvider;
     private String queryQuestion;
+    private String skillPrompt = "";
+    private boolean skillLookup;
+    private boolean skillPostProcessing;
+    private List<cn.cordys.crm.aiagent.dto.response.AiAgentToolCallDTO> skillToolLogs = new ArrayList<>();
     private List<AiAgentConversationMessage> sqlHistory = new ArrayList<>();
     private String extractedKeywords;
     private String sampleData;

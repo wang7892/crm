@@ -79,14 +79,13 @@ try {
     await page.locator('.empty-title').waitFor();
     console.log(`New chat rendered at ${width}px`);
     if (width < 768) await page.getByRole('button', { name: '聊天菜单', exact: true }).click();
-    await page.getByRole('button', { name: '搜索聊天', exact: true }).click();
-    await page.getByRole('searchbox', { name: '搜索聊天标题或问题' }).fill('历史');
+    await page.locator('.sidebar-top').screenshot({ path: `${output}/sidebar-${width}.png` });
     await page.locator('.history-item').filter({ hasText: '历史客户金额' }).click();
     await page.getByText('历史查询完成', { exact: true }).waitFor();
     if (width < 768) await page.getByRole('button', { name: '聊天菜单', exact: true }).click();
     await page.getByRole('button', { name: '配置', exact: true }).click();
     await page.getByRole('button', { name: '新建数据源', exact: true }).waitFor();
-    console.log(`Search and configuration responded at ${width}px`);
+    console.log(`History and configuration responded at ${width}px`);
     await page.screenshot({ path: `${output}/navigation-${width}.png`, fullPage: true });
     await page.getByRole('button', { name: '返回聊天', exact: true }).click();
     await page.locator('.chart-canvas canvas').waitFor();
@@ -114,9 +113,7 @@ try {
     warnings.every((warning) => warning.startsWith('AI agent chart rendering failed')),
     warnings.join('\n')
   );
-  console.log(
-    'Agent initial history, route navigation, new chat, search, configuration and chart resize checks passed.'
-  );
+  console.log('Agent history, route navigation, new chat, configuration and chart resize checks passed.');
 } finally {
   await browser.close();
 }

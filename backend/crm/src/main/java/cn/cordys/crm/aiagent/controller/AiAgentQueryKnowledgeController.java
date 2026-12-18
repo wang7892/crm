@@ -28,6 +28,11 @@ public class AiAgentQueryKnowledgeController {
         return service.list(kind, OrganizationContext.getOrganizationId(), SessionUtils.getUserId());
     }
 
+    @GetMapping("/skills") @RequiresPermissions(PermissionConstants.AGENT_READ)
+    public List<SkillDescriptor> skills(@RequestParam(required = false) String datasourceId) {
+        return service.skillCatalog(datasourceId, OrganizationContext.getOrganizationId(), SessionUtils.getUserId());
+    }
+
     @PostMapping @RequiresPermissions(PermissionConstants.AGENT_UPDATE)
     public Item save(@RequestBody Item item) {
         return service.save(item, OrganizationContext.getOrganizationId(), SessionUtils.getUserId());

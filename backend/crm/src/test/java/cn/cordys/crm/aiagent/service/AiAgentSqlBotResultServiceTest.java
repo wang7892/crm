@@ -6,7 +6,6 @@ import cn.cordys.crm.aiagent.dto.knowledge.AiAgentQueryKnowledge;
 import cn.cordys.crm.aiagent.dto.query.*;
 import cn.cordys.crm.aiagent.dto.response.*;
 import org.junit.jupiter.api.*;
-import org.springframework.test.util.ReflectionTestUtils;
 import java.util.*;
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
@@ -48,6 +47,17 @@ class AiAgentSqlBotResultServiceTest {
         verify(llm).chatText(argThat(p -> p.contains("根据给定的数据分析")),argThat(p -> p.contains("2026-01") && p.contains("200")),any());
         verify(llm,never()).chat(anyString(),anyString(),any());
     }
+    @Test void appliesBusinessRulesToSqlAnalysisAndPredictionWithoutExpandingTemplateTokens() {
+        context.setSkillPrompt("只按自然月汇总 {schema}");
+        assertThat(new AiAgentSqlBotPrompts().sqlSystem(context, "sales", ""))
+                .contains("只按自然月汇总 {schema}", "单条 SELECT");
+        when(llm.chatText(anyString(), anyString(), any())).thenReturn("按自然月汇总。");
+        when(llm.chatTextQuiet(anyString(), anyString(), any(), anyList())).thenReturn("无法预测");
+        service.analyze(previous, context, false);
+        service.analyze(previous, context, true);
+        verify(llm).chatText(contains("只按自然月汇总 {schema}"), anyString(), any());
+        verify(llm).chatTextQuiet(contains("只按自然月汇总 {schema}"), anyString(), any(), anyList());
+    }
     @Test void predictionSavesSeparateTypedRowsAndDrawsOriginalAndFutureValues() {
         when(llm.chatTextQuiet(anyString(),anyString(),any(),anyList())).thenReturn("```json\n[{\"month\":\"2026-03\",\"amount\":300},{\"month\":\"2026-04\",\"amount\":400}]\n```");
         var response=service.analyze(previous,context,true);
@@ -81,8 +91,8 @@ class AiAgentSqlBotResultServiceTest {
     }
     @Test void excelWritesModelTextAsLiteralCellsAndPreservesLongNumericIdentifiers() throws Exception {
         var table=previous.getResultTable(); table.setRows(List.of(Map.of("month","=HYPERLINK(\"example\")","amount",1234567890123456789L)));
-        try(var workbook=new org.apache.poi.xssf.usermodel.XSSFWorkbook()) {
-            ReflectionTestUtils.invokeMethod(new AiAgentChatService(),"writeSheet",workbook,"查询结果",table);
+        byte[] bytes = AiAgentSkillReport.render(previous, null);
+        try(var workbook=new org.apache.poi.xssf.usermodel.XSSFWorkbook(new java.io.ByteArrayInputStream(bytes))) {
             var row=workbook.getSheetAt(0).getRow(1);
             assertThat(row.getCell(0).getCellType()).isEqualTo(org.apache.poi.ss.usermodel.CellType.STRING);
             assertThat(row.getCell(1).getStringCellValue()).isEqualTo("1234567890123456789");
